@@ -1,0 +1,6 @@
+/target/
+/dist/
+/macos-app/.build/
+/macos-app/.swiftpm/
+/macos-app/Lib/
+.DS_Store
