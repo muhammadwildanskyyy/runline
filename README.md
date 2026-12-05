@@ -4,9 +4,9 @@
 
 ---
 
-## Screenshots
+## Preview
 
-Screenshots from the Runline notch HUD. Click any image to open it at full size.
+A look at Runline in action. Click any image to open it at full size.
 
 | Git & CI | Docker |
 | :---: | :---: |
