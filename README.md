@@ -18,9 +18,42 @@
 
 ---
 
-## 2. Download, Build & Install
+## 2. Install
 
-### Option A: Build & Run from Source
+### Option A: Homebrew (recommended)
+
+The release archive is self-contained: it bundles the SwiftUI app, the Rust
+core, and the `runline` CLI. No Rust, Cargo, Swift, or Xcode installation is
+required on the target Mac.
+
+```sh
+brew install --cask muhammadwildanskyyy/tap/runline
+```
+
+This installs `Runline.app` into `/Applications`, exposes the bundled CLI as
+`runline` on your `PATH`, and clears the macOS quarantine flag automatically.
+
+Upgrade or completely remove Runline (including the LaunchAgent, config, logs,
+and preferences):
+
+```sh
+brew upgrade --cask runline
+brew uninstall --cask --zap runline
+```
+
+**Troubleshooting.** Runline is ad-hoc signed (no paid Apple Developer account
+and no notarization). If macOS still blocks the app, clear the quarantine flag
+manually:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Runline.app
+```
+
+Because the ad-hoc signature changes between releases, macOS may require you to
+re-grant **Accessibility** or **Automation** permissions (for example, for the
+global hotkey or Apple Events integration) after upgrading.
+
+### Option B: Build & Run from Source
 
 1. **Clone the repository**:
    ```sh
@@ -40,13 +73,14 @@
    ```
    *(If an older instance is already running, restart it with `pkill -x RunlineApp; make run`.)*
 
-4. **Package standalone release artifacts (optional)**:
+4. **Package a self-contained release archive (optional)**:
    ```sh
-   make release
+   ./scripts/package-release.sh 0.1.0
    ```
-   This outputs `dist/Runline.app` and `dist/runline`.
+   This outputs `dist/Runline-v0.1.0-arm64.zip` (with the CLI embedded at
+   `Runline.app/Contents/MacOS/runline-cli`) and its `.sha256` checksum.
 
-5. **Install the `runline` CLI into your `PATH` (recommended)**:
+5. **Install the `runline` CLI into your `PATH`**:
    ```sh
    cp target/aarch64-apple-darwin/release/runline /usr/local/bin/runline
    # or ~/.local/bin/runline if ~/.local/bin is in your PATH

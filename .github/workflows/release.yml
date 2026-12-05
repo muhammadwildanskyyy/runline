@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, publish, and update Homebrew tap
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CARGO_TERM_COLOR: always
+      # Exposed at job level because GitHub does not allow the `secrets`
+      # context directly inside a step `if:` expression.
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build and package release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+          fi
+
+          chmod +x scripts/package-release.sh
+          ./scripts/package-release.sh "${VERSION}"
+
+          test -f "dist/Runline-v${VERSION}-arm64.zip"
+          test -f "dist/Runline-v${VERSION}-arm64.zip.sha256"
+          SHA256="$(awk '{print $1}' "dist/Runline-v${VERSION}-arm64.zip.sha256")"
+
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "SHA256=${SHA256}" >> "${GITHUB_ENV}"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: Runline v${{ env.VERSION }}
+          generate_release_notes: true
+          files: |
+            dist/Runline-v${{ env.VERSION }}-arm64.zip
+            dist/Runline-v${{ env.VERSION }}-arm64.zip.sha256
+
+      # Guarded so the GitHub Release still succeeds before the
+      # HOMEBREW_TAP_TOKEN secret is configured. GitHub disallows the `secrets`
+      # context in `if:`, so the token is mirrored into job-level `env` above.
+      # Equivalent intent: if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+      - name: Update Homebrew tap
+        if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          TAP_DIR="${RUNNER_TEMP}/homebrew-runline"
+          rm -rf "${TAP_DIR}"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/muhammadwildanskyyy/homebrew-runline.git" "${TAP_DIR}"
+
+          mkdir -p "${TAP_DIR}/Casks"
+          sed \
+            -e "s/^  version \".*\"/  version \"${VERSION}\"/" \
+            -e "s/^  sha256 \".*\"/  sha256 \"${SHA256}\"/" \
+            packaging/homebrew/Casks/runline.rb > "${TAP_DIR}/Casks/runline.rb"
+
+          cd "${TAP_DIR}"
+          git config user.name "runline-release-bot"
+          git config user.email "runline-release-bot@users.noreply.github.com"
+          git add Casks/runline.rb
+
+          if git diff --cached --quiet; then
+            echo "Cask is already up to date; nothing to commit."
+          else
+            git commit -m "runline ${VERSION}"
+            git push origin main
+          fi
