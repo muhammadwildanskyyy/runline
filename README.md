@@ -30,6 +30,12 @@ required on the target Mac.
 brew install --cask muhammadwildanskyyy/runline/runline
 ```
 
+If your Homebrew version requires explicit trust for third-party taps:
+
+```sh
+brew trust --cask muhammadwildanskyyy/runline/runline
+```
+
 This installs `Runline.app` into `/Applications`, exposes the bundled CLI as
 `runline` on your `PATH`, and clears the macOS quarantine flag automatically.
 
