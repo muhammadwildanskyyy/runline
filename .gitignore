@@ -4,3 +4,15 @@
 /macos-app/.swiftpm/
 /macos-app/Lib/
 .DS_Store
+.env
+.env.*
+*.log
+*.swp
+*.tmp
+*.bak
+DerivedData/
+*.dSYM
+*.zip
+*.dmg
+.vscode/
+.idea/

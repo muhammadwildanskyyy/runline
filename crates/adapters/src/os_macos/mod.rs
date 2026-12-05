@@ -10,7 +10,3 @@ pub use ports::{
 };
 pub use telemetry::MacOsTelemetryAdapter;
 pub use terminal::{escape_applescript_string, AppleScriptTerminalLauncher};
-
-pub type NoopPortScannerAdapter = MacOsPortScannerAdapter;
-pub type NoopTelemetryAdapter = MacOsTelemetryAdapter;
-pub type Iterm2LauncherStub = AppleScriptTerminalLauncher;

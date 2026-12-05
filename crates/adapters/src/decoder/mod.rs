@@ -212,5 +212,3 @@ fn is_mostly_printable(text: &str) -> bool {
         .count();
     printable * 10 >= total * 9
 }
-
-pub type NoopClipboardDecoderAdapter = PureClipboardDecoder;

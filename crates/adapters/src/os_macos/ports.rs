@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use runline_domain::config::PortsConfig;
@@ -7,6 +8,8 @@ use runline_domain::entities::{ActiveTunnel, KillSignal, PortProcess, TunnelKind
 use runline_domain::ports::PortScannerPort;
 use runline_domain::{DomainError, DomainResult};
 use tokio::process::Command;
+
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Parsed raw `lsof` listening port entry `(port, pid, process_name)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,10 +249,13 @@ pub struct MacOsPortScannerAdapter;
 #[async_trait]
 impl PortScannerPort for MacOsPortScannerAdapter {
     async fn scan_listening_ports(&self, filter: &PortsConfig) -> DomainResult<Vec<PortProcess>> {
-        let output = Command::new("/usr/sbin/lsof")
+        let mut lsof_cmd = Command::new("/usr/sbin/lsof");
+        lsof_cmd
             .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
-            .output()
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(SUBPROCESS_TIMEOUT, lsof_cmd.output())
             .await
+            .map_err(|_| DomainError::PortScanner("lsof timed out".to_string()))?
             .map_err(|err| DomainError::PortScanner(format!("failed to execute lsof: {err}")))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -267,22 +273,27 @@ impl PortScannerPort for MacOsPortScannerAdapter {
             .collect();
         let pid_csv = unique_pids.join(",");
 
+        let mut cwd_cmd = Command::new("/usr/sbin/lsof");
+        cwd_cmd
+            .args(["-a", "-d", "cwd", "-p", &pid_csv, "-F", "pn"])
+            .kill_on_drop(true);
+        let mut ps_cmd = Command::new("/bin/ps");
+        ps_cmd
+            .args(["-o", "pid=,args=", "-p", &pid_csv])
+            .kill_on_drop(true);
+
         let (cwd_out, ps_out) = tokio::join!(
-            Command::new("/usr/sbin/lsof")
-                .args(["-a", "-d", "cwd", "-p", &pid_csv, "-F", "pn"])
-                .output(),
-            Command::new("/bin/ps")
-                .args(["-o", "pid=,args=", "-p", &pid_csv])
-                .output()
+            tokio::time::timeout(SUBPROCESS_TIMEOUT, cwd_cmd.output()),
+            tokio::time::timeout(SUBPROCESS_TIMEOUT, ps_cmd.output()),
         );
 
         let cwd_map = match cwd_out {
-            Ok(out) => parse_lsof_cwd_output(&String::from_utf8_lossy(&out.stdout)),
-            Err(_) => BTreeMap::new(),
+            Ok(Ok(out)) => parse_lsof_cwd_output(&String::from_utf8_lossy(&out.stdout)),
+            _ => BTreeMap::new(),
         };
         let args_map = match ps_out {
-            Ok(out) => parse_ps_args_output(&String::from_utf8_lossy(&out.stdout)),
-            Err(_) => BTreeMap::new(),
+            Ok(Ok(out)) => parse_ps_args_output(&String::from_utf8_lossy(&out.stdout)),
+            _ => BTreeMap::new(),
         };
 
         Ok(raw_entries
@@ -298,10 +309,11 @@ impl PortScannerPort for MacOsPortScannerAdapter {
     }
 
     async fn scan_tunnels(&self) -> DomainResult<Vec<ActiveTunnel>> {
-        let output = Command::new("/bin/ps")
-            .args(["-axo", "pid=,comm=,args="])
-            .output()
+        let mut ps_cmd = Command::new("/bin/ps");
+        ps_cmd.args(["-axo", "pid=,comm=,args="]).kill_on_drop(true);
+        let output = tokio::time::timeout(SUBPROCESS_TIMEOUT, ps_cmd.output())
             .await
+            .map_err(|_| DomainError::PortScanner("ps timed out".to_string()))?
             .map_err(|err| DomainError::PortScanner(format!("failed to execute ps: {err}")))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -309,7 +321,7 @@ impl PortScannerPort for MacOsPortScannerAdapter {
     }
 
     async fn kill_process(&self, pid: u32, signal: KillSignal) -> DomainResult<()> {
-        if pid <= 1 {
+        if pid <= 1 || pid == std::process::id() {
             return Err(DomainError::InvalidInput(format!(
                 "refusing to signal protected pid {pid}"
             )));

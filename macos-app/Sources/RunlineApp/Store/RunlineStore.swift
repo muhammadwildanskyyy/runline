@@ -275,6 +275,10 @@ final class RunlineStore: ObservableObject {
     private func recordDockerStatsIfNeeded(_ next: FfiUiSnapshot) {
         guard next.dockerAvailable, (isPopupOpen || next.hudExpanded) else { return }
         let allContainers = next.composeStacks.flatMap(\.containers) + next.standaloneContainers
+        let liveContainerIds = Set(allContainers.map(\.id))
+        perContainerCpuHistory = perContainerCpuHistory.filter { liveContainerIds.contains($0.key) }
+        perContainerMemHistory = perContainerMemHistory.filter { liveContainerIds.contains($0.key) }
+
         let withStats = allContainers.filter { $0.cpuPercent != nil }
         guard !withStats.isEmpty else { return }
 
@@ -908,6 +912,25 @@ final class RunlineStore: ObservableObject {
             } catch {
                 await MainActor.run { [weak self] in
                     self?.showToast("Kill failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func copyDatabaseUri(kind: FfiDatabaseKind, label: String, fallbackUri: String) {
+        guard let core else {
+            copyToClipboard(fallbackUri, feedback: "Copied \(label) URI")
+            return
+        }
+        Task.detached { [core] in
+            do {
+                let uri = try core.getDatabaseUri(kind: kind)
+                await MainActor.run { [weak self] in
+                    self?.copyToClipboard(uri, feedback: "Copied \(label) URI")
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.showToast("Keychain error: \(error.localizedDescription)")
                 }
             }
         }

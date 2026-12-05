@@ -1,8 +1,12 @@
+export MACOSX_DEPLOYMENT_TARGET := 14.0
+
 RUST_TARGET := aarch64-apple-darwin
 RUST_TARGET_DIR := target/$(RUST_TARGET)/release
 UNIFFI_OUT := target/uniffi-swift
 MACOS_APP_DIR := macos-app
 APP_BUNDLE := target/macos/Runline.app
+ENTITLEMENTS := $(MACOS_APP_DIR)/Runline.entitlements
+APP_IDENTITY ?=
 CLI_BIN := $(RUST_TARGET_DIR)/runline
 
 .PHONY: all build rust-build bindings swift-build app release check run clean
@@ -49,12 +53,18 @@ app: swift-build
 		'  <key>CFBundlePackageType</key><string>APPL</string>' \
 		'  <key>CFBundleShortVersionString</key><string>0.1.0</string>' \
 		'  <key>CFBundleVersion</key><string>1</string>' \
+		'  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>' \
 		'  <key>LSMinimumSystemVersion</key><string>14.0</string>' \
 		'  <key>LSUIElement</key><true/>' \
+		'  <key>NSAppleEventsUsageDescription</key><string>Runline uses Apple Events to open container shells and logs in your terminal app and to manage Docker Desktop.</string>' \
 		'  <key>NSHighResolutionCapable</key><true/>' \
 		'</dict>' \
 		'</plist>' > $(APP_BUNDLE)/Contents/Info.plist
-	codesign --force --sign - $(APP_BUNDLE)
+	@if [ -n "$(APP_IDENTITY)" ]; then \
+		codesign --force --options runtime --entitlements $(ENTITLEMENTS) --sign "$(APP_IDENTITY)" $(APP_BUNDLE); \
+	else \
+		codesign --force --entitlements $(ENTITLEMENTS) --sign - $(APP_BUNDLE); \
+	fi
 
 release: app
 	chmod +x scripts/package-release.sh

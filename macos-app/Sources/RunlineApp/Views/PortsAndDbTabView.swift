@@ -10,7 +10,7 @@ struct PortsAndDbTabView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
 
-                ForEach(store.snapshot.databases, id: \.connectionUri) { db in
+                ForEach(store.snapshot.databases, id: \.kind) { db in
                     dbRow(db)
                 }
 
@@ -52,7 +52,7 @@ struct PortsAndDbTabView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(store.snapshot.ports, id: \.pid) { proc in
+                    ForEach(store.snapshot.ports, id: \.compositeId) { proc in
                         HStack(spacing: 6) {
                             Text(":\(proc.port)")
                                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
@@ -110,7 +110,11 @@ struct PortsAndDbTabView: View {
             Spacer()
 
             Button("Copy URI") {
-                store.copyToClipboard(db.connectionUri, feedback: "Copied \(dbLabel(db.kind)) URI")
+                store.copyDatabaseUri(
+                    kind: db.kind,
+                    label: dbLabel(db.kind),
+                    fallbackUri: db.connectionUri
+                )
             }
             .buttonStyle(TactileButtonStyle())
             .delayedTooltip("Copy \(dbLabel(db.kind)) connection URI to clipboard")
@@ -157,4 +161,8 @@ struct PortsAndDbTabView: View {
         case .cloudflared: return "cloudflared"
         }
     }
+}
+
+private extension FfiPortProcess {
+    var compositeId: String { "\(pid):\(port)" }
 }

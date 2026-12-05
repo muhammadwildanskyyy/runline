@@ -2,6 +2,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bollard::models::{ContainerUpdateBody, SystemDataUsageResponse};
 use bollard::query_parameters::{
@@ -481,9 +483,6 @@ fn json_u64(obj: &Map<String, Value>, keys: &[&str]) -> u64 {
 }
 
 pub async fn collect_resource_settings(client: Option<&Docker>) -> DockerResourceSettings {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let (host_cpus, host_memory_mb) = read_host_hardware();
-
     let mut engine_available = false;
     let mut server_version = String::new();
     let mut docker_root_dir = String::new();
@@ -547,7 +546,44 @@ pub async fn collect_resource_settings(client: Option<&Docker>) -> DockerResourc
         disk_usage = Some(usage);
     }
 
-    let runtime = detect_runtime_kind(home.as_deref(), &operating_system);
+    let os_clone = operating_system.clone();
+    let local_settings = tokio::task::spawn_blocking(move || {
+        collect_local_host_and_vm_settings(
+            &os_clone,
+            active_cpus,
+            active_memory_mb,
+            engine_available,
+            server_version,
+            docker_root_dir,
+            disk_usage,
+        )
+    })
+    .await;
+
+    match local_settings {
+        Ok(settings) => settings,
+        Err(_) => DockerResourceSettings {
+            engine_available,
+            active_cpus,
+            active_memory_mb,
+            ..DockerResourceSettings::default()
+        },
+    }
+}
+
+fn collect_local_host_and_vm_settings(
+    operating_system: &str,
+    active_cpus: u32,
+    active_memory_mb: u64,
+    engine_available: bool,
+    server_version: String,
+    docker_root_dir: String,
+    disk_usage: Option<DockerDiskUsage>,
+) -> DockerResourceSettings {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (host_cpus, host_memory_mb) = read_host_hardware();
+
+    let runtime = detect_runtime_kind(home.as_deref(), operating_system);
     let fallback_cpus = if active_cpus > 0 {
         active_cpus
     } else {
@@ -740,7 +776,16 @@ pub fn move_sparse_file_safely(src: &Path, dst: &Path) -> DomainResult<()> {
     }
 
     let file_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("disk");
-    let tmp_dest = dst.with_file_name(format!(".{file_name}.runline.{}.tmp", std::process::id()));
+    static SPARSE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SPARSE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dest = dst.with_file_name(format!(
+        ".{file_name}.runline.{}.{nanos}.{seq}.tmp",
+        std::process::id()
+    ));
 
     let expected_len = std::fs::metadata(src)
         .map_err(|err| DomainError::Docker(format!("failed to stat {}: {err}", src.display())))?
@@ -772,9 +817,8 @@ pub(crate) fn copy_sparse_file_fast(src: &Path, dst: &Path, expected_len: u64) -
     let mut src_file = File::open(src)
         .map_err(|err| DomainError::Docker(format!("failed opening {}: {err}", src.display())))?;
     let mut dst_file = OpenOptions::new()
-        .create(true)
         .write(true)
-        .truncate(true)
+        .create_new(true)
         .open(dst)
         .map_err(|err| DomainError::Docker(format!("failed creating {}: {err}", dst.display())))?;
 

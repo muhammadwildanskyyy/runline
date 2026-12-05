@@ -228,8 +228,6 @@ fn collect_ahead_commits(
     (ahead, items)
 }
 
-pub type NoopGitScannerAdapter = Git2ScannerAdapter;
-
 #[cfg(test)]
 mod tests {
     use super::*;

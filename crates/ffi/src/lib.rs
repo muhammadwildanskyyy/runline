@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use runline_adapters::{
     current_uid, default_socket_path, AppleScriptTerminalLauncher, BollardDockerAdapter,
-    FsConfigLoader, Git2ScannerAdapter, GitHubActionsAdapter, HttpLocalLlmAdapter,
-    KeyringSecretStore, MacOsLaunchAgentAdapter, MacOsPortScannerAdapter, MacOsTelemetryAdapter,
-    PureClipboardDecoder, TcpWireDbProbeAdapter, UnixSocketIpcServer,
+    CachedSecretStore, FsConfigLoader, Git2ScannerAdapter, GitHubActionsAdapter,
+    HttpLocalLlmAdapter, KeyringSecretStore, MacOsLaunchAgentAdapter, MacOsPortScannerAdapter,
+    MacOsTelemetryAdapter, PureClipboardDecoder, TcpWireDbProbeAdapter, UnixSocketIpcServer,
 };
 use runline_domain::entities::{
     ActiveTunnel, AlertEvent, AlertKind, BuildStatus, BuildTimer, CiRepoStatus, CiRunState,
@@ -466,6 +467,16 @@ impl From<DatabaseKind> for FfiDatabaseKind {
     }
 }
 
+impl From<FfiDatabaseKind> for DatabaseKind {
+    fn from(value: FfiDatabaseKind) -> Self {
+        match value {
+            FfiDatabaseKind::Postgres => Self::Postgres,
+            FfiDatabaseKind::Redis => Self::Redis,
+            FfiDatabaseKind::MongoDb => Self::MongoDb,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiDbHealth {
     pub kind: FfiDatabaseKind,
@@ -475,6 +486,7 @@ pub struct FfiDbHealth {
     pub latency_ms: Option<u64>,
     pub message: Option<String>,
     pub connection_uri: String,
+    pub has_saved_uri: bool,
 }
 
 impl From<DbHealth> for FfiDbHealth {
@@ -487,6 +499,7 @@ impl From<DbHealth> for FfiDbHealth {
             latency_ms: value.latency_ms,
             message: value.message,
             connection_uri: value.connection_uri,
+            has_saved_uri: value.has_saved_uri,
         }
     }
 }
@@ -883,12 +896,27 @@ pub trait StateListener: Send + Sync {
     fn on_alert(&self, alert: FfiAlert);
 }
 
+enum ListenerEvent {
+    Snapshot(Box<FfiUiSnapshot>),
+    Alert(FfiAlert),
+}
+
 #[derive(uniffi::Object)]
 pub struct RunlineCore {
-    runtime: Runtime,
+    runtime: Option<Runtime>,
     service: Arc<RunlineService>,
     cancel_token: CancellationToken,
     _log_guard: Option<WorkerGuard>,
+}
+
+impl RunlineCore {
+    fn rt(&self) -> Result<&Runtime, FfiError> {
+        self.runtime
+            .as_ref()
+            .ok_or_else(|| FfiError::OperationFailed {
+                reason: "RunlineCore runtime has shut down".to_string(),
+            })
+    }
 }
 
 #[uniffi::export]
@@ -899,42 +927,71 @@ impl RunlineCore {
     }
 
     pub fn get_snapshot(&self) -> FfiUiSnapshot {
-        self.runtime.block_on(self.service.snapshot()).into()
+        let Some(rt) = self.runtime.as_ref() else {
+            return AppSnapshot::default().into();
+        };
+        rt.block_on(self.service.snapshot()).into()
     }
 
     pub fn register_listener(&self, listener: Box<dyn StateListener>) {
+        let Some(rt) = self.runtime.as_ref() else {
+            return;
+        };
         let listener: Arc<dyn StateListener> = Arc::from(listener);
         let current = self.get_snapshot();
-        listener.on_state_changed(current);
 
-        let state_listener = Arc::clone(&listener);
+        let (evt_tx, mut evt_rx) = tokio::sync::mpsc::channel::<ListenerEvent>(128);
+        let dispatch_listener = Arc::clone(&listener);
+        if let Err(err) = std::thread::Builder::new()
+            .name("runline-ffi-listener".to_string())
+            .spawn(move || {
+                while let Some(evt) = evt_rx.blocking_recv() {
+                    match evt {
+                        ListenerEvent::Snapshot(snap) => dispatch_listener.on_state_changed(*snap),
+                        ListenerEvent::Alert(alert) => dispatch_listener.on_alert(alert),
+                    }
+                }
+            })
+        {
+            tracing::warn!(error = %err, "failed to spawn FFI listener dispatch thread");
+            return;
+        }
+
+        let _ = evt_tx.try_send(ListenerEvent::Snapshot(Box::new(current)));
+
+        let state_tx = evt_tx.clone();
         self.service
-            .spawn_state_forwarder(self.runtime.handle(), move |snapshot| {
-                state_listener.on_state_changed(snapshot.into());
+            .spawn_state_forwarder(rt.handle(), move |snapshot| {
+                let _ = state_tx.try_send(ListenerEvent::Snapshot(Box::new(snapshot.into())));
             });
 
-        let alert_listener = listener;
         self.service
-            .spawn_alert_forwarder(self.runtime.handle(), move |alert| {
-                alert_listener.on_alert(alert.into());
+            .spawn_alert_forwarder(rt.handle(), move |alert| {
+                let _ = evt_tx.try_send(ListenerEvent::Alert(alert.into()));
             });
     }
 
     pub fn send_test_pulse(&self, message: String, level: FfiStatusLevel) -> FfiUiSnapshot {
-        self.runtime
-            .block_on(self.service.record_ping(message, level.into()))
+        let Some(rt) = self.runtime.as_ref() else {
+            return AppSnapshot::default().into();
+        };
+        rt.block_on(self.service.record_ping(message, level.into()))
             .into()
     }
 
     pub fn set_hud_expanded(&self, expanded: bool) -> FfiUiSnapshot {
-        self.runtime
-            .block_on(self.service.set_hud_expanded(expanded))
-            .into()
+        let Some(rt) = self.runtime.as_ref() else {
+            return AppSnapshot::default().into();
+        };
+        rt.block_on(self.service.set_hud_expanded(expanded)).into()
     }
 
     pub fn refresh_now(&self) -> FfiUiSnapshot {
-        let expanded = self.runtime.block_on(self.service.snapshot()).hud_expanded;
-        self.runtime.block_on(self.service.refresh_all(expanded));
+        let Some(rt) = self.runtime.as_ref() else {
+            return AppSnapshot::default().into();
+        };
+        let expanded = rt.block_on(self.service.snapshot()).hud_expanded;
+        rt.block_on(self.service.refresh_all(expanded));
         self.get_snapshot()
     }
 
@@ -943,7 +1000,7 @@ impl RunlineCore {
         container_id: String,
         action: FfiContainerAction,
     ) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.container_action(&container_id, action.into()))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -951,7 +1008,7 @@ impl RunlineCore {
     }
 
     pub fn remove_container(&self, container_id: String, force: bool) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.remove_container(&container_id, force))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -963,7 +1020,7 @@ impl RunlineCore {
         project: String,
         action: FfiContainerAction,
     ) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.stack_action(&project, action.into()))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -971,7 +1028,7 @@ impl RunlineCore {
     }
 
     pub fn remove_stack(&self, project: String, force: bool) -> Result<u32, FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.remove_stack(&project, force))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -979,7 +1036,7 @@ impl RunlineCore {
     }
 
     pub fn prune_unused(&self) -> Result<u64, FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.prune_unused())
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -987,7 +1044,7 @@ impl RunlineCore {
     }
 
     pub fn get_docker_resource_settings(&self) -> Result<FfiDockerResourceSettings, FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.get_docker_resource_settings())
             .map(Into::into)
             .map_err(|err| FfiError::OperationFailed {
@@ -999,7 +1056,7 @@ impl RunlineCore {
         &self,
         update: FfiDockerResourceUpdate,
     ) -> Result<FfiDockerResourceSettings, FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.update_docker_resource_settings(update.into()))
             .map(Into::into)
             .map_err(|err| FfiError::OperationFailed {
@@ -1013,7 +1070,7 @@ impl RunlineCore {
         cpu_cores: f64,
         memory_mb: u64,
     ) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(
                 self.service
                     .update_container_resources(&container_id, cpu_cores, memory_mb),
@@ -1024,7 +1081,7 @@ impl RunlineCore {
     }
 
     pub fn prune_build_cache(&self) -> Result<u64, FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.prune_build_cache())
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -1032,7 +1089,7 @@ impl RunlineCore {
     }
 
     pub fn control_docker_desktop(&self, action: FfiContainerAction) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.control_docker_desktop(action.into()))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -1044,7 +1101,7 @@ impl RunlineCore {
         container_id: String,
         tail_lines: u32,
     ) -> Result<Vec<String>, FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(
                 self.service
                     .fetch_container_logs(&container_id, usize::try_from(tail_lines).unwrap_or(50)),
@@ -1055,31 +1112,39 @@ impl RunlineCore {
     }
 
     pub fn open_container_shell(&self, container_id: String) -> Result<(), FfiError> {
-        self.service
-            .open_container_shell(&container_id)
+        self.rt()?
+            .block_on(self.service.open_container_shell(&container_id))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
             })
     }
 
     pub fn open_container_logs_terminal(&self, container_id: String) -> Result<(), FfiError> {
-        self.service
-            .open_container_logs_terminal(&container_id)
+        self.rt()?
+            .block_on(self.service.open_container_logs_terminal(&container_id))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
             })
     }
 
     pub fn kill_port(&self, pid: u32, force: bool) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.kill_port(pid, force))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
             })
     }
 
+    pub fn get_database_uri(&self, kind: FfiDatabaseKind) -> Result<String, FfiError> {
+        self.rt()?
+            .block_on(self.service.get_database_uri(kind.into()))
+            .map_err(|err| FfiError::OperationFailed {
+                reason: err.to_string(),
+            })
+    }
+
     pub fn flush_redis(&self, host: String, port: u16) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.flush_redis(&host, port))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -1087,7 +1152,7 @@ impl RunlineCore {
     }
 
     pub fn unload_llm(&self, provider: FfiLlmProvider, model_name: String) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.unload_llm(provider.into(), &model_name))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -1095,19 +1160,21 @@ impl RunlineCore {
     }
 
     pub fn inspect_clipboard(&self, text: String) -> FfiUiSnapshot {
-        self.runtime
-            .block_on(self.service.inspect_clipboard(&text))
-            .into()
+        let Some(rt) = self.runtime.as_ref() else {
+            return AppSnapshot::default().into();
+        };
+        rt.block_on(self.service.inspect_clipboard(&text)).into()
     }
 
     pub fn dismiss_decoded_clip(&self) -> FfiUiSnapshot {
-        self.runtime
-            .block_on(self.service.dismiss_decoded_clip())
-            .into()
+        let Some(rt) = self.runtime.as_ref() else {
+            return AppSnapshot::default().into();
+        };
+        rt.block_on(self.service.dismiss_decoded_clip()).into()
     }
 
     pub fn set_manual_caffeinate(&self, active: bool) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.set_manual_caffeinate(active))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -1115,11 +1182,13 @@ impl RunlineCore {
     }
 
     pub fn notify_system_wake(&self) {
-        self.runtime.block_on(self.service.notify_system_wake());
+        if let Some(rt) = self.runtime.as_ref() {
+            rt.block_on(self.service.notify_system_wake());
+        }
     }
 
     pub fn run_preset(&self, preset_name: String, start: bool) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.run_preset(&preset_name, start))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
@@ -1127,15 +1196,29 @@ impl RunlineCore {
     }
 
     pub fn save_github_pat(&self, token: String) -> Result<(), FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.save_github_pat(&token))
             .map_err(|err| FfiError::OperationFailed {
                 reason: err.to_string(),
             })
     }
 
+    pub fn delete_github_pat(&self) -> Result<(), FfiError> {
+        self.rt()?
+            .block_on(self.service.delete_github_pat())
+            .map_err(|err| FfiError::OperationFailed {
+                reason: err.to_string(),
+            })
+    }
+
     pub fn get_git_ci_config(&self) -> FfiGitCiConfig {
-        let (github_repos, scan_dirs) = self.runtime.block_on(self.service.get_git_ci_config());
+        let Some(rt) = self.runtime.as_ref() else {
+            return FfiGitCiConfig {
+                github_repos: Vec::new(),
+                scan_dirs: Vec::new(),
+            };
+        };
+        let (github_repos, scan_dirs) = rt.block_on(self.service.get_git_ci_config());
         FfiGitCiConfig {
             github_repos,
             scan_dirs,
@@ -1147,7 +1230,7 @@ impl RunlineCore {
         github_repos: Vec<String>,
         scan_dirs: Vec<String>,
     ) -> Result<FfiUiSnapshot, FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.update_git_ci_config(github_repos, scan_dirs))
             .map(Into::into)
             .map_err(|err| FfiError::OperationFailed {
@@ -1156,7 +1239,7 @@ impl RunlineCore {
     }
 
     pub fn set_launch_at_login(&self, enabled: bool) -> Result<FfiUiSnapshot, FfiError> {
-        self.runtime
+        self.rt()?
             .block_on(self.service.set_launch_at_login(enabled))
             .map(Into::into)
             .map_err(|err| FfiError::OperationFailed {
@@ -1201,7 +1284,8 @@ impl RunlineCore {
                 reason: err.to_string(),
             })?;
 
-        let secrets: Arc<dyn SecretStorePort> = Arc::new(KeyringSecretStore);
+        let secrets: Arc<dyn SecretStorePort> =
+            Arc::new(CachedSecretStore::new(Arc::new(KeyringSecretStore)));
 
         let ports = ServicePorts {
             config: config_port,
@@ -1214,17 +1298,16 @@ impl RunlineCore {
             decoder: Arc::new(PureClipboardDecoder),
             telemetry: Arc::new(MacOsTelemetryAdapter::default()),
             terminal: Arc::new(AppleScriptTerminalLauncher::new(
-                loaded_cfg.general.terminal,
+                loaded_cfg.general.terminal.clone(),
             )),
             secrets,
             launch_agent: Arc::new(MacOsLaunchAgentAdapter::default_user_agent()),
         };
 
-        let service = RunlineService::new(ports, cancel_token.clone()).map_err(|err| {
-            FfiError::InitFailed {
+        let service = RunlineService::new_with_config(ports, loaded_cfg, cancel_token.clone())
+            .map_err(|err| FfiError::InitFailed {
                 reason: err.to_string(),
-            }
-        })?;
+            })?;
 
         if start_background {
             service.start_background_tasks(runtime.handle());
@@ -1234,7 +1317,7 @@ impl RunlineCore {
         tracing::info!("RunlineCore initialized via UniFFI");
 
         Ok(Arc::new(Self {
-            runtime,
+            runtime: Some(runtime),
             service,
             cancel_token,
             _log_guard: log_guard,
@@ -1280,6 +1363,13 @@ fn start_ipc_server(
 impl Drop for RunlineCore {
     fn drop(&mut self) {
         self.cancel_token.cancel();
+        if let Some(rt) = self.runtime.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(Duration::from_secs(2));
+            }
+        }
     }
 }
 
@@ -1332,8 +1422,48 @@ mod tests {
             .clone();
         assert!(recorded.iter().any(|s| s.status_text == "FFI Ready"));
 
-        let decoded = core.inspect_clipboard("ZGV2cHVsc2Utb2s=".to_string());
+        let decoded = core.inspect_clipboard("cnVubGluZS1vaw==".to_string());
         assert!(decoded.decoded_clip.is_some());
+
+        core.shutdown();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        Ok(())
+    }
+
+    #[test]
+    fn listener_can_reenter_runline_core_synchronously_without_tokio_panic(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct ReentrantListener {
+            core: Arc<RunlineCore>,
+            called: Arc<Mutex<bool>>,
+        }
+
+        impl StateListener for ReentrantListener {
+            fn on_state_changed(&self, _snapshot: FfiUiSnapshot) {
+                let _ = self.core.get_snapshot();
+                if let Ok(mut guard) = self.called.lock() {
+                    *guard = true;
+                }
+            }
+
+            fn on_alert(&self, _alert: FfiAlert) {}
+        }
+
+        let tmp_root =
+            std::env::temp_dir().join(format!("runline-ffi-reentrant-{}", std::process::id()));
+        let core = RunlineCore::new_with_options(
+            Some(tmp_root.join("config.toml")),
+            Some(tmp_root.join("logs")),
+            false,
+        )?;
+        let called = Arc::new(Mutex::new(false));
+        core.register_listener(Box::new(ReentrantListener {
+            core: Arc::clone(&core),
+            called: Arc::clone(&called),
+        }));
+        let _ = core.send_test_pulse("Reentrant".to_string(), FfiStatusLevel::Ok);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(*called.lock().map_err(|e| format!("{e}"))?);
 
         core.shutdown();
         let _ = std::fs::remove_dir_all(&tmp_root);

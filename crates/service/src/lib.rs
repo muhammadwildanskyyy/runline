@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runline_domain::entities::{
     ActiveTunnel, AlertEvent, AlertKind, BannerPing, BuildStatus, BuildTimer, CiRunState,
-    ContainerAction, ContainerState, DockerResourceSettings, DockerResourceUpdate, IpcMessage,
-    KillSignal, LlmProvider,
+    ContainerAction, ContainerState, DatabaseKind, DockerResourceSettings, DockerResourceUpdate,
+    IpcMessage, KillSignal, LlmProvider,
 };
 use runline_domain::ports::{
     CiProviderPort, ClipboardDecoderPort, ConfigPort, DbProbePort, DockerDaemonEvent,
@@ -16,10 +16,11 @@ use runline_domain::ports::{
     SecretStorePort, SystemTelemetryPort, TerminalLauncher,
 };
 use runline_domain::{
-    evaluate_idle_battery_containers, group_containers_by_compose, AppConfig, AppSnapshot,
-    DomainError, DomainResult, ExitClassification, StatusLevel,
+    evaluate_idle_battery_containers, group_containers_by_compose, redact_sensitive_command,
+    validate_github_repo_slug, AppConfig, AppSnapshot, DomainError, DomainResult,
+    ExitClassification, StatusLevel,
 };
-use tokio::sync::{broadcast, Notify, RwLock};
+use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub use error::ServiceError;
@@ -73,6 +74,7 @@ impl DockerEventSink for ServiceDockerEventSink {
 pub struct RunlineService {
     ports: ServicePorts,
     state: RwLock<AppState>,
+    config_write_lock: Mutex<()>,
     tx: broadcast::Sender<AppSnapshot>,
     alert_tx: broadcast::Sender<AlertEvent>,
     expand_notify: Notify,
@@ -80,12 +82,21 @@ pub struct RunlineService {
 }
 
 impl RunlineService {
-    /// Initializes `RunlineService` with loaded configuration and initial snapshot.
+    /// Initializes `RunlineService` by loading configuration from `ports.config` and building the initial snapshot.
     pub fn new(
         ports: ServicePorts,
         cancel_token: CancellationToken,
     ) -> Result<Arc<Self>, ServiceError> {
         let config = ports.config.load_config()?;
+        Self::new_with_config(ports, config, cancel_token)
+    }
+
+    /// Initializes `RunlineService` with an already-loaded `AppConfig` to avoid duplicate startup disk I/O.
+    pub fn new_with_config(
+        ports: ServicePorts,
+        config: AppConfig,
+        cancel_token: CancellationToken,
+    ) -> Result<Arc<Self>, ServiceError> {
         let version = env!("CARGO_PKG_VERSION").to_string();
         let launch_at_login = ports.launch_agent.is_enabled();
         let github_pat_configured = ports
@@ -131,6 +142,7 @@ impl RunlineService {
         Ok(Arc::new(Self {
             ports,
             state,
+            config_write_lock: Mutex::new(()),
             tx,
             alert_tx,
             expand_notify: Notify::new(),
@@ -475,13 +487,16 @@ impl RunlineService {
         };
 
         let (git_res, ci_res) = tokio::join!(git_fut, ci_fut);
-        let pat_configured = self
-            .ports
-            .secrets
-            .get_secret(GITHUB_SERVICE, GITHUB_ACCOUNT)
-            .ok()
-            .flatten()
-            .is_some_and(|s| !s.trim().is_empty());
+        let secrets = Arc::clone(&self.ports.secrets);
+        let pat_configured = tokio::task::spawn_blocking(move || {
+            secrets
+                .get_secret(GITHUB_SERVICE, GITHUB_ACCOUNT)
+                .ok()
+                .flatten()
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+        .await
+        .unwrap_or(false);
 
         let next_snapshot = {
             let mut guard = self.state.write().await;
@@ -556,6 +571,7 @@ impl RunlineService {
                 cwd,
                 started_at_epoch_ms,
             } => {
+                let sanitized_command = redact_sensitive_command(&command);
                 let threshold_secs = self
                     .state
                     .read()
@@ -568,7 +584,7 @@ impl RunlineService {
                     guard.build_generation = guard.build_generation.saturating_add(1);
                     guard.snapshot.active_build = Some(BuildTimer {
                         id: id.clone(),
-                        command: command.clone(),
+                        command: sanitized_command,
                         cwd,
                         started_at_epoch_ms,
                         elapsed_secs: 0,
@@ -643,7 +659,7 @@ impl RunlineService {
                     let generation = guard.build_generation;
 
                     let next = if let Some(build) = guard.snapshot.active_build.as_mut() {
-                        if build.id == id || build.status == BuildStatus::Running {
+                        if build.id == id {
                             build.elapsed_secs = duration_secs.max(build.elapsed_secs);
                             build.status = if exit_code == 0 {
                                 BuildStatus::Succeeded
@@ -795,34 +811,35 @@ impl RunlineService {
         container_id: &str,
         action: ContainerAction,
     ) -> DomainResult<()> {
-        self.ports
-            .docker
-            .perform_action(container_id, action)
-            .await?;
+        let safe_id = validate_docker_identifier(container_id)?;
+        self.ports.docker.perform_action(&safe_id, action).await?;
         let expanded = self.state.read().await.snapshot.hud_expanded;
         self.refresh_docker(expanded).await;
         Ok(())
     }
 
     pub async fn remove_container(&self, container_id: &str, force: bool) -> DomainResult<()> {
-        self.ports
-            .docker
-            .remove_container(container_id, force)
-            .await?;
+        let safe_id = validate_docker_identifier(container_id)?;
+        self.ports.docker.remove_container(&safe_id, force).await?;
         let expanded = self.state.read().await.snapshot.hud_expanded;
         self.refresh_docker(expanded).await;
         Ok(())
     }
 
     pub async fn stack_action(&self, project: &str, action: ContainerAction) -> DomainResult<()> {
-        self.ports.docker.stack_action(project, action).await?;
+        let safe_project = validate_docker_identifier(project)?;
+        self.ports
+            .docker
+            .stack_action(&safe_project, action)
+            .await?;
         let expanded = self.state.read().await.snapshot.hud_expanded;
         self.refresh_docker(expanded).await;
         Ok(())
     }
 
     pub async fn remove_stack(&self, project: &str, force: bool) -> DomainResult<u32> {
-        let removed = self.ports.docker.remove_stack(project, force).await?;
+        let safe_project = validate_docker_identifier(project)?;
+        let removed = self.ports.docker.remove_stack(&safe_project, force).await?;
         let expanded = self.state.read().await.snapshot.hud_expanded;
         self.refresh_docker(expanded).await;
         Ok(removed)
@@ -855,9 +872,10 @@ impl RunlineService {
         cpu_cores: f64,
         memory_mb: u64,
     ) -> DomainResult<()> {
+        let safe_id = validate_docker_identifier(container_id)?;
         self.ports
             .docker
-            .update_container_resources(container_id, cpu_cores, memory_mb)
+            .update_container_resources(&safe_id, cpu_cores, memory_mb)
             .await?;
         let expanded = self.state.read().await.snapshot.hud_expanded;
         self.refresh_docker(expanded).await;
@@ -880,19 +898,20 @@ impl RunlineService {
         container_id: &str,
         tail_lines: usize,
     ) -> DomainResult<Vec<String>> {
-        self.ports.docker.fetch_logs(container_id, tail_lines).await
+        let safe_id = validate_docker_identifier(container_id)?;
+        self.ports.docker.fetch_logs(&safe_id, tail_lines).await
     }
 
-    pub fn open_container_shell(&self, container_id: &str) -> DomainResult<()> {
-        let safe_id = sanitize_shell_token(container_id)?;
+    pub async fn open_container_shell(&self, container_id: &str) -> DomainResult<()> {
+        let safe_id = validate_docker_identifier(container_id)?;
         let cmd = format!("docker exec -it {safe_id} sh");
-        self.ports.terminal.open_command_tab(&cmd)
+        self.ports.terminal.open_command_tab(&cmd).await
     }
 
-    pub fn open_container_logs_terminal(&self, container_id: &str) -> DomainResult<()> {
-        let safe_id = sanitize_shell_token(container_id)?;
+    pub async fn open_container_logs_terminal(&self, container_id: &str) -> DomainResult<()> {
+        let safe_id = validate_docker_identifier(container_id)?;
         let cmd = format!("docker logs -f --tail 100 {safe_id}");
-        self.ports.terminal.open_command_tab(&cmd)
+        self.ports.terminal.open_command_tab(&cmd).await
     }
 
     pub async fn kill_port(&self, pid: u32, force: bool) -> DomainResult<()> {
@@ -907,7 +926,18 @@ impl RunlineService {
         Ok(())
     }
 
+    pub async fn get_database_uri(&self, kind: DatabaseKind) -> DomainResult<String> {
+        let db_cfg = self.state.read().await.config.databases.clone();
+        self.ports.databases.get_connection_uri(&db_cfg, kind).await
+    }
+
     pub async fn flush_redis(&self, host: &str, port: u16) -> DomainResult<()> {
+        let redis_cfg = self.state.read().await.config.databases.redis.clone();
+        if !redis_cfg.enabled || redis_cfg.host != host || redis_cfg.port != port {
+            return Err(DomainError::InvalidInput(format!(
+                "refusing Redis FLUSHALL for unconfigured endpoint {host}:{port}"
+            )));
+        }
         self.ports.databases.flush_redis(host, port).await?;
         self.refresh_databases_and_llms().await;
         Ok(())
@@ -1020,15 +1050,29 @@ impl RunlineService {
     }
 
     pub async fn save_github_pat(&self, token: &str) -> DomainResult<()> {
-        let trimmed = token.trim();
+        let trimmed = token.trim().to_string();
         if trimmed.is_empty() {
             return Err(DomainError::InvalidInput(
                 "GitHub PAT cannot be empty".to_string(),
             ));
         }
-        self.ports
-            .secrets
-            .set_secret(GITHUB_SERVICE, GITHUB_ACCOUNT, trimmed)?;
+        let secrets = Arc::clone(&self.ports.secrets);
+        tokio::task::spawn_blocking(move || {
+            secrets.set_secret(GITHUB_SERVICE, GITHUB_ACCOUNT, &trimmed)
+        })
+        .await
+        .map_err(|err| DomainError::SecretStore(format!("secret task failed: {err}")))??;
+        self.refresh_git_and_cicd().await;
+        Ok(())
+    }
+
+    pub async fn delete_github_pat(&self) -> DomainResult<()> {
+        let secrets = Arc::clone(&self.ports.secrets);
+        tokio::task::spawn_blocking(move || secrets.delete_secret(GITHUB_SERVICE, GITHUB_ACCOUNT))
+            .await
+            .map_err(|err| {
+                DomainError::SecretStore(format!("secret delete task failed: {err}"))
+            })??;
         self.refresh_git_and_cicd().await;
         Ok(())
     }
@@ -1049,13 +1093,20 @@ impl RunlineService {
         let clean_repos = normalize_github_repos(github_repos)?;
         let clean_scan_dirs = normalize_unique_entries(scan_dirs);
 
+        let _cfg_lock = self.config_write_lock.lock().await;
+        let mut next_cfg = self.state.read().await.config.clone();
+        next_cfg.cicd.github.repos = clean_repos;
+        next_cfg.cicd.github.enabled = !next_cfg.cicd.github.repos.is_empty();
+        next_cfg.git.scan_dirs = clean_scan_dirs;
+
+        let cfg_port = Arc::clone(&self.ports.config);
+        let cfg_to_save = next_cfg.clone();
+        tokio::task::spawn_blocking(move || cfg_port.save_config(&cfg_to_save))
+            .await
+            .map_err(|err| DomainError::Config(format!("config save task failed: {err}")))??;
+
         {
             let mut guard = self.state.write().await;
-            let mut next_cfg = guard.config.clone();
-            next_cfg.cicd.github.repos = clean_repos;
-            next_cfg.cicd.github.enabled = !next_cfg.cicd.github.repos.is_empty();
-            next_cfg.git.scan_dirs = clean_scan_dirs;
-            self.ports.config.save_config(&next_cfg)?;
             guard.config = next_cfg;
         }
 
@@ -1066,8 +1117,14 @@ impl RunlineService {
     }
 
     pub async fn set_launch_at_login(&self, enabled: bool) -> DomainResult<AppSnapshot> {
-        self.ports.launch_agent.set_enabled(enabled)?;
-        let actual = self.ports.launch_agent.is_enabled();
+        let launch_agent = Arc::clone(&self.ports.launch_agent);
+        let actual = tokio::task::spawn_blocking(move || -> DomainResult<bool> {
+            launch_agent.set_enabled(enabled)?;
+            Ok(launch_agent.is_enabled())
+        })
+        .await
+        .map_err(|err| DomainError::Telemetry(format!("launch agent task failed: {err}")))??;
+
         let updated = {
             let mut guard = self.state.write().await;
             guard.snapshot.launch_at_login = actual;
@@ -1146,13 +1203,11 @@ fn normalize_github_repos(items: Vec<String>) -> DomainResult<Vec<String>> {
             .trim_start_matches("github.com/")
             .trim_matches('/');
         let without_git = stripped.strip_suffix(".git").unwrap_or(stripped);
-        let mut parts = without_git.split('/').filter(|p| !p.is_empty());
-        let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
-            return Err(DomainError::InvalidInput(format!(
+        let normalized = validate_github_repo_slug(without_git).map_err(|_| {
+            DomainError::InvalidInput(format!(
                 "invalid GitHub repo '{trimmed}', expected owner/repo"
-            )));
-        };
-        let normalized = format!("{owner}/{repo}");
+            ))
+        })?;
         if seen.insert(normalized.clone()) {
             out.push(normalized);
         }
@@ -1172,15 +1227,18 @@ fn normalize_unique_entries(items: Vec<String>) -> Vec<String> {
     out
 }
 
-fn sanitize_shell_token(token: &str) -> DomainResult<String> {
+fn validate_docker_identifier(token: &str) -> DomainResult<String> {
     let trimmed = token.trim();
     if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         return Err(DomainError::InvalidInput(format!(
-            "unsafe container identifier '{token}'"
+            "unsafe container or stack identifier '{token}'"
         )));
     }
     Ok(trimmed.to_string())
@@ -1270,9 +1328,9 @@ mod tests {
     use async_trait::async_trait;
     use runline_domain::config::{DatabasesConfig, GitConfig, LlmConfig, PortsConfig};
     use runline_domain::entities::{
-        ActiveTunnel, CiRepoStatus, Container, ContainerAction, DbHealth, DecodedClip,
-        DirtyGitRepo, DockerResourceSettings, DockerResourceUpdate, KillSignal, LlmModel,
-        LlmProvider, PortProcess, SystemTelemetry, TunnelKind,
+        ActiveTunnel, CiRepoStatus, Container, ContainerAction, DatabaseKind, DbHealth,
+        DecodedClip, DirtyGitRepo, DockerResourceSettings, DockerResourceUpdate, KillSignal,
+        LlmModel, LlmProvider, PortProcess, SystemTelemetry, TunnelKind,
     };
     use runline_domain::ports::{
         CiProviderPort, ClipboardDecoderPort, ConfigPort, DbProbePort, DockerEventSink, DockerPort,
@@ -1375,6 +1433,18 @@ mod tests {
         async fn probe_all(&self, _c: &DatabasesConfig) -> DomainResult<Vec<DbHealth>> {
             Ok(Vec::new())
         }
+        async fn get_connection_uri(
+            &self,
+            c: &DatabasesConfig,
+            kind: DatabaseKind,
+        ) -> DomainResult<String> {
+            let ep = match kind {
+                DatabaseKind::Postgres => &c.postgres,
+                DatabaseKind::Redis => &c.redis,
+                DatabaseKind::MongoDb => &c.mongodb,
+            };
+            Ok(kind.default_uri(&ep.host, ep.port))
+        }
         async fn flush_redis(&self, _h: &str, _p: u16) -> DomainResult<()> {
             Ok(())
         }
@@ -1437,8 +1507,9 @@ mod tests {
     }
 
     struct MockTerminal;
+    #[async_trait]
     impl TerminalLauncher for MockTerminal {
-        fn open_command_tab(&self, _cmd: &str) -> DomainResult<()> {
+        async fn open_command_tab(&self, _cmd: &str) -> DomainResult<()> {
             Ok(())
         }
     }
@@ -1575,6 +1646,90 @@ mod tests {
 
         svc.shutdown();
         assert!(cancel.is_cancelled());
+
+        // Unconfigured Redis endpoint must be rejected by service flush_redis
+        assert!(svc.flush_redis("10.0.0.9", 6379).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn out_of_order_command_finished_does_not_cancel_newer_active_build(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = AppConfig::default();
+        cfg.general.command_timer_threshold_secs = 1;
+        let cancel = CancellationToken::new();
+        let svc = RunlineService::new(
+            test_ports(
+                cfg,
+                Arc::new(MockDocker::default()),
+                Arc::new(MockPortScanner::default()),
+                Arc::new(MockTelemetry::default()),
+            ),
+            cancel.clone(),
+        )?;
+
+        let handle = tokio::runtime::Handle::current();
+        svc.process_ipc_message(
+            &handle,
+            runline_domain::entities::IpcMessage::CommandStarted {
+                id: "build-new".to_string(),
+                command: "cargo build".to_string(),
+                cwd: None,
+                started_at_epoch_ms: 2000,
+            },
+        )
+        .await;
+
+        // Stale finish event for an older build must be ignored
+        svc.process_ipc_message(
+            &handle,
+            runline_domain::entities::IpcMessage::CommandFinished {
+                id: "build-old".to_string(),
+                exit_code: 1,
+                duration_secs: 5,
+            },
+        )
+        .await;
+
+        let snap = svc.snapshot().await;
+        let active = snap
+            .active_build
+            .ok_or("active_build should still be present")?;
+        assert_eq!(active.id, "build-new");
+        assert_eq!(
+            active.status,
+            runline_domain::entities::BuildStatus::Running
+        );
+
+        svc.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn docker_actions_reject_invalid_container_and_stack_identifiers(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cancel = CancellationToken::new();
+        let svc = RunlineService::new(
+            test_ports(
+                AppConfig::default(),
+                Arc::new(MockDocker::default()),
+                Arc::new(MockPortScanner::default()),
+                Arc::new(MockTelemetry::default()),
+            ),
+            cancel,
+        )?;
+
+        for bad in ["", "   ", "../evil", "foo/bar", "id?force=1", "a b"] {
+            assert!(svc
+                .container_action(bad, ContainerAction::Start)
+                .await
+                .is_err());
+            assert!(svc.remove_container(bad, false).await.is_err());
+            assert!(svc.stack_action(bad, ContainerAction::Stop).await.is_err());
+            assert!(svc.remove_stack(bad, false).await.is_err());
+            assert!(svc.update_container_resources(bad, 1.0, 256).await.is_err());
+            assert!(svc.fetch_container_logs(bad, 20).await.is_err());
+        }
         Ok(())
     }
 

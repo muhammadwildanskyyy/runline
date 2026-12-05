@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var statusItem: NSStatusItem?
     private var contextMenu: NSMenu?
     private var statusMenuItem: NSMenuItem?
+    private var toggleMenuItem: NSMenuItem?
     private var hotkeyMonitor: GlobalHotkeyMonitor?
     private var cancellables: Set<AnyCancellable> = []
 
@@ -154,6 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         )
         toggleItem.target = self
         menu.addItem(toggleItem)
+        self.toggleMenuItem = toggleItem
 
         let refreshItem = NSMenuItem(
             title: "Refresh Now",
@@ -182,6 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 guard let self, let item = self.statusItem else { return }
                 self.updateStatusButton(item: item, snapshot: snapshot)
                 self.statusMenuItem?.title = snapshot.statusText
+                self.toggleMenuItem?.title = "Open / Close Popup (\(snapshot.globalHotkey))"
             }
             .store(in: &cancellables)
     }

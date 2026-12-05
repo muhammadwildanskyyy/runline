@@ -178,7 +178,7 @@ struct GitAndCiTabView: View {
 
             if isExpanded {
                 VStack(spacing: 4) {
-                    ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
+                    ForEach(runs, id: \.compositeId) { run in
                         ciChildRow(run)
                     }
                 }
@@ -519,7 +519,7 @@ struct GitAndCiTabView: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(repo.dirtyFiles.enumerated()), id: \.offset) { _, file in
+                    ForEach(repo.dirtyFiles, id: \.compositeId) { file in
                         HStack(spacing: 6) {
                             Text(file.status)
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -587,7 +587,7 @@ struct GitAndCiTabView: View {
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(commits.enumerated()), id: \.offset) { _, commit in
+                    ForEach(commits, id: \.hash) { commit in
                         HStack(spacing: 6) {
                             Text(commit.hash)
                                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
@@ -730,4 +730,12 @@ struct GitAndCiTabView: View {
             }
         }
     }
+}
+
+private extension FfiCiRepoStatus {
+    var compositeId: String { "\(workflowName):\(branch)" }
+}
+
+private extension FfiDirtyFileEntry {
+    var compositeId: String { "\(status):\(path)" }
 }

@@ -665,11 +665,15 @@ public protocol RunlineCoreProtocol: AnyObject, Sendable {
     
     func controlDockerDesktop(action: FfiContainerAction) throws 
     
+    func deleteGithubPat() throws 
+    
     func dismissDecodedClip()  -> FfiUiSnapshot
     
     func fetchContainerLogs(containerId: String, tailLines: UInt32) throws  -> [String]
     
     func flushRedis(host: String, port: UInt16) throws 
+    
+    func getDatabaseUri(kind: FfiDatabaseKind) throws  -> String
     
     func getDockerResourceSettings() throws  -> FfiDockerResourceSettings
     
@@ -804,6 +808,14 @@ open func controlDockerDesktop(action: FfiContainerAction)throws   {try rustCall
 }
 }
     
+open func deleteGithubPat()throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_runline_core_fn_method_runlinecore_delete_github_pat(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
 open func dismissDecodedClip() -> FfiUiSnapshot  {
     return try!  FfiConverterTypeFfiUiSnapshot_lift(try! rustCall() {
         uniffiCallStatus in
@@ -832,6 +844,16 @@ open func flushRedis(host: String, port: UInt16)throws   {try rustCallWithError(
         FfiConverterUInt16.lower(port),uniffiCallStatus
     )
 }
+}
+    
+open func getDatabaseUri(kind: FfiDatabaseKind)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_runline_core_fn_method_runlinecore_get_database_uri(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiDatabaseKind_lower(kind),uniffiCallStatus
+    )
+})
 }
     
 open func getDockerResourceSettings()throws  -> FfiDockerResourceSettings  {
@@ -1505,10 +1527,11 @@ public struct FfiDbHealth: Equatable, Hashable {
     public var latencyMs: UInt64?
     public var message: String?
     public var connectionUri: String
+    public var hasSavedUri: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(kind: FfiDatabaseKind, host: String, port: UInt16, reachable: Bool, latencyMs: UInt64?, message: String?, connectionUri: String) {
+    public init(kind: FfiDatabaseKind, host: String, port: UInt16, reachable: Bool, latencyMs: UInt64?, message: String?, connectionUri: String, hasSavedUri: Bool) {
         self.kind = kind
         self.host = host
         self.port = port
@@ -1516,6 +1539,7 @@ public struct FfiDbHealth: Equatable, Hashable {
         self.latencyMs = latencyMs
         self.message = message
         self.connectionUri = connectionUri
+        self.hasSavedUri = hasSavedUri
     }
 
     
@@ -1540,7 +1564,8 @@ public struct FfiConverterTypeFfiDbHealth: FfiConverterRustBuffer {
                 reachable: FfiConverterBool.read(from: &buf), 
                 latencyMs: FfiConverterOptionUInt64.read(from: &buf), 
                 message: FfiConverterOptionString.read(from: &buf), 
-                connectionUri: FfiConverterString.read(from: &buf)
+                connectionUri: FfiConverterString.read(from: &buf), 
+                hasSavedUri: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -1552,6 +1577,7 @@ public struct FfiConverterTypeFfiDbHealth: FfiConverterRustBuffer {
         FfiConverterOptionUInt64.write(value.latencyMs, into: &buf)
         FfiConverterOptionString.write(value.message, into: &buf)
         FfiConverterString.write(value.connectionUri, into: &buf)
+        FfiConverterBool.write(value.hasSavedUri, into: &buf)
     }
 }
 
@@ -4685,6 +4711,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_runline_core_checksum_method_runlinecore_control_docker_desktop() != 30937) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_runline_core_checksum_method_runlinecore_delete_github_pat() != 46495) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_runline_core_checksum_method_runlinecore_dismiss_decoded_clip() != 3093) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4692,6 +4721,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_runline_core_checksum_method_runlinecore_flush_redis() != 57469) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_runline_core_checksum_method_runlinecore_get_database_uri() != 59121) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_runline_core_checksum_method_runlinecore_get_docker_resource_settings() != 35382) {

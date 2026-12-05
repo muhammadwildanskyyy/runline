@@ -27,7 +27,7 @@ impl AppConfig {
         Ok(parsed)
     }
 
-    /// Validates configuration invariants (such as non-inverted port ranges).
+    /// Validates configuration invariants (such as non-inverted port ranges and GitHub slugs).
     pub fn validate(&self) -> DomainResult<()> {
         for range in &self.ports.ranges {
             if range[0] > range[1] {
@@ -37,8 +37,42 @@ impl AppConfig {
                 )));
             }
         }
+        for repo in &self.cicd.github.repos {
+            validate_github_repo_slug(repo)?;
+        }
         Ok(())
     }
+}
+
+/// Validates a strict `owner/repo` GitHub repository slug.
+/// Rejects path traversal (`.`, `..`), extra path segments, query/fragment delimiters,
+/// and characters outside `[A-Za-z0-9._-]`.
+pub fn validate_github_repo_slug(raw: &str) -> DomainResult<String> {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(DomainError::Config(format!(
+            "invalid GitHub repo '{raw}', expected owner/repo"
+        )));
+    };
+
+    if !is_valid_slug_segment(owner) || !is_valid_slug_segment(repo) {
+        return Err(DomainError::Config(format!(
+            "invalid GitHub repo '{raw}', expected owner/repo with [A-Za-z0-9._-] characters"
+        )));
+    }
+
+    Ok(format!("{owner}/{repo}"))
+}
+
+fn is_valid_slug_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 100
+        && segment != "."
+        && segment != ".."
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

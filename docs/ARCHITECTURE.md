@@ -39,7 +39,7 @@ flowchart TB
         Llm["HttpLocalLlmAdapter (Ollama / LM Studio)"]
         CiCd["GitHubActionsAdapter (Actions + Deployments + Check Runs + Commit Status)"]
         Git["Git2ScannerAdapter (git2 working tree + all local branches)"]
-        Ipc["UnixSocketIpcServer (~/.local/share/runline or $TMPDIR/runline-$UID.sock)"]
+        Ipc["UnixSocketIpcServer (~/Library/Application Support/Runline/runline-$UID.sock)"]
         Os["MacOsTelemetryAdapter, KeyringSecretStore, LaunchAgent, Terminal"]
     end
 
@@ -86,7 +86,7 @@ flowchart TB
 7. `GitScannerPort` — scan local repos for dirty files & unpushed commits across branches
 8. `ClipboardDecoderPort` — decode JWT, timestamps, JSON, Base64, URL strings
 9. `SystemTelemetryPort` — macOS memory pressure, swap, battery, `caffeinate` assertion
-10. `TerminalLauncher` — open shell/log tabs in configured terminal (`iterm2`, `terminal`, `warp`, `ghostty`)
+10. `TerminalLauncher` — open shell/log tabs in configured terminal (`iterm2`, `terminal`)
 11. `SecretStorePort` — macOS Keychain read/write
 12. `LaunchAgentPort` — manage `~/Library/LaunchAgents/com.runline.agent.plist`
 
@@ -113,7 +113,7 @@ flowchart TB
 - Supports live container stats, compose stack grouping, build cache pruning, and editing Colima YAML / Docker Desktop `settings.json` (preserving unrelated keys).
 
 ### 4.4 Unix Socket IPC (`crates/adapters/src/ipc/mod.rs`)
-`UnixSocketIpcServer` binds a `0600`-permissioned Unix domain socket (default `$TMPDIR/runline-<uid>.sock` or `/tmp/runline-<uid>.sock`) accepting NDJSON `IpcMessage` lines from `runline` CLI:
+`UnixSocketIpcServer` binds a `0600`-permissioned Unix domain socket inside a `0700` user-owned directory (`~/Library/Application Support/Runline/runline-<uid>.sock`, or `$TMPDIR/runline-<uid>/runline-<uid>.sock` when `HOME` is unset) accepting bounded NDJSON `IpcMessage` lines from `runline` CLI:
 - `BuildStart` / `BuildFinish` (from `zsh` `preexec`/`precmd` hooks)
 - `Ping` (transient HUD banner notification)
 

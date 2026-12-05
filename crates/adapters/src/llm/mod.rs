@@ -9,6 +9,18 @@ use runline_domain::{DomainError, DomainResult};
 use serde::Deserialize;
 use tokio::process::Command;
 
+const LMS_TIMEOUT: Duration = Duration::from_secs(4);
+
+pub(crate) fn validate_model_name(model_name: &str) -> DomainResult<&str> {
+    let trimmed = model_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+        return Err(DomainError::InvalidInput(format!(
+            "invalid LLM model name '{model_name}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
 /// Local LLM adapter supporting Ollama (`/api/ps` + `keep_alive: 0`) and LM Studio (`lms` CLI / API).
 #[derive(Debug, Clone)]
 pub struct HttpLocalLlmAdapter {
@@ -123,7 +135,9 @@ impl HttpLocalLlmAdapter {
 
     async fn fetch_lm_studio(&self, base_url: &str) -> Vec<LlmModel> {
         let lms_bin = find_lms_cli();
-        if let Ok(output) = Command::new(&lms_bin).args(["ps", "--json"]).output().await {
+        let mut cmd = Command::new(&lms_bin);
+        cmd.args(["ps", "--json"]).kill_on_drop(true);
+        if let Ok(Ok(output)) = tokio::time::timeout(LMS_TIMEOUT, cmd.output()).await {
             if output.status.success() {
                 let models = parse_lms_ps_json(&output.stdout);
                 if !models.is_empty() {
@@ -172,11 +186,12 @@ impl LlmPort for HttpLocalLlmAdapter {
         provider: LlmProvider,
         model_name: &str,
     ) -> DomainResult<()> {
+        let safe_model = validate_model_name(model_name)?;
         match provider {
             LlmProvider::Ollama => {
                 let url = format!("{}/api/generate", config.ollama_url.trim_end_matches('/'));
                 let body = serde_json::json!({
-                    "model": model_name,
+                    "model": safe_model,
                     "keep_alive": 0
                 });
                 let resp = self
@@ -198,17 +213,18 @@ impl LlmPort for HttpLocalLlmAdapter {
             }
             LlmProvider::LmStudio => {
                 let lms_bin = find_lms_cli();
-                let output = Command::new(&lms_bin)
-                    .args(["unload", model_name])
-                    .output()
+                let mut cmd = Command::new(&lms_bin);
+                cmd.args(["unload", safe_model]).kill_on_drop(true);
+                let output = tokio::time::timeout(LMS_TIMEOUT, cmd.output())
                     .await
+                    .map_err(|_| DomainError::Llm("`lms unload` timed out".to_string()))?
                     .map_err(|err| {
                         DomainError::Llm(format!("failed to execute `lms unload`: {err}"))
                     })?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                     return Err(DomainError::Llm(format!(
-                        "`lms unload {model_name}` failed: {stderr}"
+                        "`lms unload {safe_model}` failed: {stderr}"
                     )));
                 }
                 Ok(())
@@ -216,5 +232,3 @@ impl LlmPort for HttpLocalLlmAdapter {
         }
     }
 }
-
-pub type NoopLlmAdapter = HttpLocalLlmAdapter;

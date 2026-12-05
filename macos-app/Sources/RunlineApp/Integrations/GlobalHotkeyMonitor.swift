@@ -36,7 +36,7 @@ final class GlobalHotkeyMonitor {
         )
         guard status == noErr else { return }
 
-        let hotKeyID = EventHotKeyID(signature: 0x4456_5053, id: 1) // 'DVPS'
+        let hotKeyID = EventHotKeyID(signature: 0x524E_4C4E, id: 1) // 'RNLN'
         RegisterEventHotKey(
             parsed.keyCode,
             parsed.modifiers,

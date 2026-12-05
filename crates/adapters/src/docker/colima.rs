@@ -266,7 +266,7 @@ pub fn merge_colima_yaml(raw: &str, update: &DockerResourceUpdate) -> DomainResu
                     i += 1;
                 }
 
-                emit_colima_docker_block(&mut out_lines, &update.daemon, &preserved_block_lines);
+                emit_colima_docker_block(&mut out_lines, &update.daemon, &preserved_block_lines)?;
                 continue;
             }
         }
@@ -287,7 +287,7 @@ pub fn merge_colima_yaml(raw: &str, update: &DockerResourceUpdate) -> DomainResu
         }
     }
     if update.update_daemon_settings && !saw_docker {
-        emit_colima_docker_block(&mut out_lines, &update.daemon, &[]);
+        emit_colima_docker_block(&mut out_lines, &update.daemon, &[])?;
     }
 
     let mut result = out_lines.join("\n");
@@ -297,29 +297,91 @@ pub fn merge_colima_yaml(raw: &str, update: &DockerResourceUpdate) -> DomainResu
     Ok(result)
 }
 
+fn validate_docker_size_literal(raw: &str, field: &str) -> DomainResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DomainError::Docker(format!("{field} cannot be empty")));
+    }
+    if trimmed.len() > 32
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '"' | '\'' | '\\' | '#' | ':' | ' '))
+    {
+        return Err(DomainError::Docker(format!(
+            "invalid {field}: contains disallowed characters"
+        )));
+    }
+
+    let split_idx = trimmed
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .unwrap_or(trimmed.len());
+    let (num_part, unit_part) = trimmed.split_at(split_idx);
+    if num_part.is_empty()
+        || num_part.starts_with('.')
+        || num_part.ends_with('.')
+        || num_part.matches('.').count() > 1
+        || !num_part.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+    {
+        return Err(DomainError::Docker(format!(
+            "invalid {field}: expected numeric Docker size literal (e.g. \"20GB\", \"64m\")"
+        )));
+    }
+
+    let valid_unit = matches!(
+        unit_part.to_ascii_lowercase().as_str(),
+        "" | "b"
+            | "k"
+            | "kb"
+            | "kib"
+            | "m"
+            | "mb"
+            | "mib"
+            | "g"
+            | "gb"
+            | "gib"
+            | "t"
+            | "tb"
+            | "tib"
+    );
+    if !valid_unit {
+        return Err(DomainError::Docker(format!(
+            "invalid {field}: unsupported size unit '{unit_part}'"
+        )));
+    }
+
+    Ok(trimmed.to_string())
+}
+
 fn emit_colima_docker_block(
     out_lines: &mut Vec<String>,
     daemon: &DockerDaemonSettings,
     preserved_lines: &[String],
-) {
+) -> DomainResult<()> {
+    let keep = if daemon.builder_gc_keep_storage.trim().is_empty() {
+        "20GB".to_string()
+    } else {
+        validate_docker_size_literal(&daemon.builder_gc_keep_storage, "builder_gc_keep_storage")?
+    };
+    let shm = daemon.default_shm_size.trim();
+    let validated_shm = if shm.is_empty() {
+        None
+    } else {
+        Some(validate_docker_size_literal(shm, "default_shm_size")?)
+    };
+
     out_lines.push("docker:".to_string());
     out_lines.push(format!("  experimental: {}", daemon.experimental));
     out_lines.push("  builder:".to_string());
     out_lines.push("    gc:".to_string());
     out_lines.push(format!("      enabled: {}", daemon.builder_gc_enabled));
-    let keep = if daemon.builder_gc_keep_storage.trim().is_empty() {
-        "20GB"
-    } else {
-        daemon.builder_gc_keep_storage.trim()
-    };
     out_lines.push(format!("      defaultKeepStorage: \"{keep}\""));
-    let shm = daemon.default_shm_size.trim();
-    if !shm.is_empty() {
+    if let Some(shm) = validated_shm {
         out_lines.push(format!("  default-shm-size: \"{shm}\""));
     }
     for extra in preserved_lines {
         out_lines.push(extra.clone());
     }
+    Ok(())
 }
 
 fn format_colima_memory_gib(memory_mb: u64) -> String {

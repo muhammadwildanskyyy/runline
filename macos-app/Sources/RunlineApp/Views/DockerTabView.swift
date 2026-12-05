@@ -389,7 +389,7 @@ struct DockerTabView: View {
 
                     if !container.ports.isEmpty {
                         HStack(spacing: 6) {
-                            ForEach(container.ports, id: \.hostPort) { port in
+                            ForEach(container.ports, id: \.compositeId) { port in
                                 Button("localhost:\(port.hostPort) → :\(port.containerPort)") {
                                     store.openPortInBrowser(port: port.hostPort)
                                 }
@@ -469,9 +469,12 @@ struct DockerTabView: View {
             }
 
             ScrollView {
+                let logRows = store.inspectedLogs.enumerated().map { idx, line in
+                    LogLineRow(id: "\(container.id):\(idx):\(line)", text: line)
+                }
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(store.inspectedLogs.enumerated()), id: \.offset) { _, line in
-                        Text(line)
+                    ForEach(logRows) { row in
+                        Text(row.text)
                             .font(.system(size: 10, design: .monospaced))
                             .textSelection(.enabled)
                     }
@@ -503,4 +506,13 @@ struct DockerTabView: View {
         let kb = Double(bytes) / 1024.0
         return String(format: "%.0fK", kb)
     }
+}
+
+private struct LogLineRow: Identifiable {
+    let id: String
+    let text: String
+}
+
+private extension FfiPortBinding {
+    var compositeId: String { "\(hostPort):\(containerPort):\(`protocol`)" }
 }

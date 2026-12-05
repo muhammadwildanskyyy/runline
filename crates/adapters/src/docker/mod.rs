@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub mod colima;
@@ -123,57 +124,90 @@ pub fn resolve_docker_context_socket(home_dir: &Path) -> Option<String> {
     None
 }
 
-/// Bollard-backed Docker Engine adapter with socket auto-detection, compose grouping metadata,
-/// lazy stats streaming, log tailing, and live event streaming.
+const MAX_FETCH_LOG_LINES: usize = 500;
+const MAX_FETCH_LOG_BYTES: usize = 1024 * 1024;
+const FETCH_LOG_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bollard-backed Docker Engine adapter with socket auto-detection, client caching,
+/// compose grouping metadata, lazy stats streaming, log tailing, and live event streaming.
 #[derive(Debug, Default, Clone)]
 pub struct BollardDockerAdapter {
     explicit_socket: Option<String>,
+    cached_client: Arc<tokio::sync::Mutex<Option<Docker>>>,
 }
 
 impl BollardDockerAdapter {
     pub fn new() -> Self {
         Self {
             explicit_socket: None,
+            cached_client: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
     pub fn with_socket(socket_path: impl Into<String>) -> Self {
         Self {
             explicit_socket: Some(socket_path.into()),
+            cached_client: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
-    async fn connect(&self) -> Result<Docker, AdapterError> {
-        let candidates = match &self.explicit_socket {
-            Some(path) => vec![path.clone()],
-            None => {
-                let docker_host = std::env::var("DOCKER_HOST").ok();
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                let mut list =
-                    resolve_docker_socket_candidates(docker_host.as_deref(), home.as_deref());
-                if let Ok(colima_home) = std::env::var("COLIMA_HOME") {
-                    let trimmed = colima_home.trim();
-                    if !trimmed.is_empty() {
-                        let sock = PathBuf::from(trimmed)
-                            .join("default")
-                            .join("docker.sock")
-                            .display()
-                            .to_string();
-                        if !list.contains(&sock) {
-                            list.insert(0, sock);
+    async fn invalidate_cached_client(&self) {
+        let mut guard = self.cached_client.lock().await;
+        *guard = None;
+    }
+
+    async fn resolve_existing_candidates(&self) -> Vec<String> {
+        let explicit = self.explicit_socket.clone();
+        tokio::task::spawn_blocking(move || {
+            let candidates = match explicit {
+                Some(path) => vec![path],
+                None => {
+                    let docker_host = std::env::var("DOCKER_HOST").ok();
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let mut list =
+                        resolve_docker_socket_candidates(docker_host.as_deref(), home.as_deref());
+                    if let Ok(colima_home) = std::env::var("COLIMA_HOME") {
+                        let trimmed = colima_home.trim();
+                        if !trimmed.is_empty() {
+                            let sock = PathBuf::from(trimmed)
+                                .join("default")
+                                .join("docker.sock")
+                                .display()
+                                .to_string();
+                            if !list.contains(&sock) {
+                                list.insert(0, sock);
+                            }
                         }
                     }
+                    list
                 }
-                list
+            };
+            candidates
+                .into_iter()
+                .filter(|p| Path::new(p).exists())
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    async fn connect(&self) -> Result<Docker, AdapterError> {
+        {
+            let guard = self.cached_client.lock().await;
+            if let Some(client) = guard.as_ref() {
+                return Ok(client.clone());
             }
-        };
+        }
+
+        let candidates = self.resolve_existing_candidates().await;
+        if candidates.is_empty() {
+            return Err(AdapterError::Docker(
+                "no existing Docker socket found".to_string(),
+            ));
+        }
 
         let mut last_err = "no Docker socket candidates available".to_string();
         for socket_path in candidates {
-            if !Path::new(&socket_path).exists() {
-                last_err = format!("socket not found at {socket_path}");
-                continue;
-            }
             match Docker::connect_with_unix(&socket_path, 15, API_DEFAULT_VERSION) {
                 Ok(raw_client) => {
                     // Negotiate API version dynamically so daemons older than API_DEFAULT_VERSION
@@ -184,7 +218,11 @@ impl BollardDockerAdapter {
                     )
                     .await
                     {
-                        Ok(Ok(negotiated)) => return Ok(negotiated),
+                        Ok(Ok(negotiated)) => {
+                            let mut guard = self.cached_client.lock().await;
+                            *guard = Some(negotiated.clone());
+                            return Ok(negotiated);
+                        }
                         Ok(Err(err)) => {
                             last_err =
                                 format!("version negotiation failed on {socket_path}: {err}");
@@ -244,16 +282,35 @@ impl BollardDockerAdapter {
 #[async_trait]
 impl DockerPort for BollardDockerAdapter {
     async fn is_available(&self) -> bool {
-        self.connect().await.is_ok()
+        let Ok(client) = self.connect().await else {
+            return false;
+        };
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(2), client.ping()).await,
+            Ok(Ok(_))
+        ) {
+            return true;
+        }
+        self.invalidate_cached_client().await;
+        let Ok(reconnected) = self.connect().await else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), reconnected.ping()).await,
+            Ok(Ok(_))
+        )
     }
 
     async fn list_containers(&self, include_stats: bool) -> DomainResult<Vec<Container>> {
         let client = self.connect().await?;
         let options = ListContainersOptionsBuilder::default().all(true).build();
-        let summaries = client
-            .list_containers(Some(options))
-            .await
-            .map_err(|err| AdapterError::Docker(format!("list_containers failed: {err}")))?;
+        let summaries = match client.list_containers(Some(options)).await {
+            Ok(list) => list,
+            Err(err) => {
+                self.invalidate_cached_client().await;
+                return Err(AdapterError::Docker(format!("list_containers failed: {err}")).into());
+            }
+        };
 
         let mut containers: Vec<Container> =
             summaries.into_iter().map(map_container_summary).collect();
@@ -411,7 +468,8 @@ impl DockerPort for BollardDockerAdapter {
 
     async fn fetch_logs(&self, container_id: &str, tail_lines: usize) -> DomainResult<Vec<String>> {
         let client = self.connect().await?;
-        let tail = tail_lines.max(1).to_string();
+        let bounded_tail = tail_lines.clamp(1, MAX_FETCH_LOG_LINES);
+        let tail = bounded_tail.to_string();
         let options = LogsOptionsBuilder::default()
             .stdout(true)
             .stderr(true)
@@ -419,25 +477,53 @@ impl DockerPort for BollardDockerAdapter {
             .build();
         let mut stream = client.logs(container_id, Some(options));
         let mut lines = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(output) => {
-                    let raw = output.to_string();
-                    for line in raw.lines() {
-                        let trimmed = line.trim_end();
-                        if !trimmed.is_empty() {
+        let mut total_bytes: usize = 0;
+
+        let collect_fut = async {
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(output) => {
+                        let raw = output.to_string();
+                        for line in raw.lines() {
+                            let trimmed = line.trim_end();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if lines.len() >= bounded_tail
+                                || total_bytes.saturating_add(trimmed.len()) > MAX_FETCH_LOG_BYTES
+                            {
+                                return Ok(());
+                            }
+                            total_bytes = total_bytes.saturating_add(trimmed.len());
                             lines.push(trimmed.to_string());
                         }
                     }
+                    Err(err) => {
+                        return Err(DomainError::Docker(format!(
+                            "log stream failed for {container_id}: {err}"
+                        )));
+                    }
                 }
-                Err(err) => {
-                    return Err(DomainError::Docker(format!(
-                        "log stream failed for {container_id}: {err}"
-                    )));
+            }
+            Ok(())
+        };
+
+        match tokio::time::timeout(FETCH_LOG_TIMEOUT, collect_fut).await {
+            Ok(Ok(())) => Ok(lines),
+            Ok(Err(err)) => {
+                self.invalidate_cached_client().await;
+                Err(err)
+            }
+            Err(_) => {
+                if lines.is_empty() {
+                    Err(DomainError::Docker(format!(
+                        "log stream timed out for {container_id}"
+                    )))
+                } else {
+                    Ok(lines)
                 }
             }
         }
-        Ok(lines)
     }
 
     async fn watch_events(&self, sink: Box<dyn DockerEventSink>) -> DomainResult<()> {
@@ -491,12 +577,14 @@ impl DockerPort for BollardDockerAdapter {
                     }
                 }
                 Err(err) => {
+                    self.invalidate_cached_client().await;
                     return Err(DomainError::Docker(format!(
                         "docker event stream error: {err}"
                     )));
                 }
             }
         }
+        self.invalidate_cached_client().await;
         Ok(())
     }
 
@@ -727,6 +815,3 @@ pub fn compute_container_stats(stats: &ContainerStatsResponse) -> ContainerStats
         pids,
     }
 }
-
-/// Kept as an alias type for backward compatibility with Phase 0 references.
-pub type NoopDockerAdapter = BollardDockerAdapter;

@@ -1,7 +1,11 @@
-use std::process::Command;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use runline_domain::ports::TerminalLauncher;
 use runline_domain::{DomainError, DomainResult};
+use tokio::process::Command;
+
+const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Escapes a command string for safe inclusion inside an AppleScript double-quoted string literal.
 pub fn escape_applescript_string(input: &str) -> String {
@@ -71,13 +75,15 @@ end tell"#
     }
 }
 
+#[async_trait]
 impl TerminalLauncher for AppleScriptTerminalLauncher {
-    fn open_command_tab(&self, command: &str) -> DomainResult<()> {
+    async fn open_command_tab(&self, command: &str) -> DomainResult<()> {
         let script = self.build_script(command);
-        let output = Command::new("/usr/bin/osascript")
-            .arg("-e")
-            .arg(&script)
-            .output()
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.arg("-e").arg(&script).kill_on_drop(true);
+        let output = tokio::time::timeout(OSASCRIPT_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| DomainError::Terminal("osascript timed out".to_string()))?
             .map_err(|err| DomainError::Terminal(format!("failed to invoke osascript: {err}")))?;
 
         if !output.status.success() {

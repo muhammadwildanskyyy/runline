@@ -24,7 +24,7 @@
 
 1. **Clone the repository**:
    ```sh
-   git clone <repository-url> runline
+   git clone https://github.com/muhammadwildanskyyy/runline.git runline
    cd runline
    ```
 
@@ -118,7 +118,7 @@ Runline works out of the box with built-in defaults. To customize, create or edi
 
 ```toml
 [general]
-terminal = "iterm2" # "iterm2", "terminal", "warp", or "ghostty"
+terminal = "iterm2" # "iterm2" or "terminal"
 global_hotkey = "Cmd+Shift+D"
 command_timer_threshold_secs = 10
 idle_container_battery_hours = 2
@@ -133,7 +133,7 @@ ollama_url = "http://localhost:11434"
 lm_studio_url = "http://localhost:1234"
 
 [git]
-scan_dirs = ["~/Programming"]
+scan_dirs = ["~/projects"]
 
 [cicd.github]
 enabled = true
@@ -151,3 +151,9 @@ dev = ["postgres", "redis"]
 - **`runline status` says socket unreachable**: Make sure `Runline.app` is running; the GUI app hosts the Unix IPC socket.
 - **GitHub/Vercel rate limit or missing private repo status**: Ensure your GitHub PAT is saved via **Set GitHub PAT** in the app or `runline secret set-github-pat`.
 - **Logs**: Application logs are written to `~/Library/Logs/Runline/runline.log`.
+
+---
+
+## 7. License
+
+Runline is released under the [MIT License](LICENSE).

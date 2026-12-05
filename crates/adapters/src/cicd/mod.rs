@@ -1,11 +1,12 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
 use runline_domain::entities::{CiRepoStatus, CiRunState};
 use runline_domain::ports::{CiProviderPort, SecretStorePort};
-use runline_domain::{DomainError, DomainResult};
+use runline_domain::{validate_github_repo_slug, DomainError, DomainResult};
 use serde::Deserialize;
 
 pub const GITHUB_KEYCHAIN_SERVICE: &str = "com.runline.github";
@@ -38,6 +39,75 @@ impl SecretStorePort for KeyringSecretStore {
                 "keychain write failed for {service}/{account}: {err}"
             ))
         })
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> DomainResult<()> {
+        let entry = keyring::Entry::new(service, account).map_err(|err| {
+            DomainError::SecretStore(format!("keychain entry init failed: {err}"))
+        })?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(DomainError::SecretStore(format!(
+                "keychain delete failed for {service}/{account}: {err}"
+            ))),
+        }
+    }
+}
+
+/// In-memory caching wrapper around a `SecretStorePort` (e.g. `KeyringSecretStore`) so
+/// background pollers do not repeatedly invoke macOS Keychain IPC every polling cycle.
+pub struct CachedSecretStore {
+    inner: Arc<dyn SecretStorePort>,
+    cache: RwLock<HashMap<(String, String), Option<String>>>,
+}
+
+impl CachedSecretStore {
+    pub fn new(inner: Arc<dyn SecretStorePort>) -> Self {
+        Self {
+            inner,
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn invalidate(&self, service: &str, account: &str) {
+        if let Ok(mut guard) = self.cache.write() {
+            guard.remove(&(service.to_string(), account.to_string()));
+        }
+    }
+}
+
+impl SecretStorePort for CachedSecretStore {
+    fn get_secret(&self, service: &str, account: &str) -> DomainResult<Option<String>> {
+        let key = (service.to_string(), account.to_string());
+        if let Ok(guard) = self.cache.read() {
+            if let Some(cached) = guard.get(&key) {
+                return Ok(cached.clone());
+            }
+        }
+        let fetched = self.inner.get_secret(service, account)?;
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert(key, fetched.clone());
+        }
+        Ok(fetched)
+    }
+
+    fn set_secret(&self, service: &str, account: &str, secret: &str) -> DomainResult<()> {
+        self.inner.set_secret(service, account, secret)?;
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert(
+                (service.to_string(), account.to_string()),
+                Some(secret.to_string()),
+            );
+        }
+        Ok(())
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> DomainResult<()> {
+        self.inner.delete_secret(service, account)?;
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert((service.to_string(), account.to_string()), None);
+        }
+        Ok(())
     }
 }
 
@@ -411,13 +481,30 @@ impl GitHubActionsAdapter {
     }
 
     async fn fetch_single_repo(&self, repo: &str, pat: Option<&str>) -> Vec<CiRepoStatus> {
+        let Ok(validated_repo) = validate_github_repo_slug(repo) else {
+            return vec![CiRepoStatus {
+                repo: repo.to_string(),
+                workflow_name: "Invalid repository slug".to_string(),
+                branch: "-".to_string(),
+                state: CiRunState::Unknown,
+                html_url: None,
+            }];
+        };
+        let repo = validated_repo.as_str();
+
         let (actions_res, deployment_opt) = tokio::join!(
             self.fetch_actions_run(repo, pat),
             self.fetch_latest_deployment(repo, pat),
         );
 
         let (head_sha, branch_hint) = match &actions_res {
-            Ok(Some(run)) => (run.head_sha.clone(), run.head_branch.as_str()),
+            Ok(Some(run)) => (
+                run.head_sha
+                    .as_deref()
+                    .filter(|sha| is_valid_commit_ref(sha))
+                    .map(str::to_string),
+                run.head_branch.as_str(),
+            ),
             _ => (None, "HEAD"),
         };
         let commit_ref = head_sha.as_deref().unwrap_or("HEAD");
@@ -555,6 +642,12 @@ fn select_extra_status(
     vercel_check_run.or(commit_status)
 }
 
+pub fn is_valid_commit_ref(commit_ref: &str) -> bool {
+    commit_ref == "HEAD"
+        || ((7..=64).contains(&commit_ref.len())
+            && commit_ref.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 pub fn map_github_run_state(status: Option<&str>, conclusion: Option<&str>) -> CiRunState {
     match status.unwrap_or_default() {
         "queued" | "in_progress" | "waiting" | "requested" | "pending" => CiRunState::Running,
@@ -589,11 +682,16 @@ impl CiProviderPort for GitHubActionsAdapter {
         if repos.is_empty() {
             return Ok(Vec::new());
         }
-        let pat = self
-            .secrets
-            .get_secret(GITHUB_KEYCHAIN_SERVICE, GITHUB_KEYCHAIN_ACCOUNT)
-            .ok()
-            .flatten();
+        let secrets = Arc::clone(&self.secrets);
+        let pat = tokio::task::spawn_blocking(move || {
+            secrets
+                .get_secret(GITHUB_KEYCHAIN_SERVICE, GITHUB_KEYCHAIN_ACCOUNT)
+                .ok()
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten();
 
         let futures = repos
             .iter()
@@ -682,5 +780,18 @@ mod tests {
             selected.as_ref().map(|s| s.state),
             Some(CiRunState::Failure)
         );
+    }
+
+    #[test]
+    fn commit_ref_validation_accepts_head_and_hex_shas_only() {
+        assert!(is_valid_commit_ref("HEAD"));
+        assert!(is_valid_commit_ref("abcdef1"));
+        assert!(is_valid_commit_ref(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(!is_valid_commit_ref("main?foo=bar"));
+        assert!(!is_valid_commit_ref("../etc/passwd"));
+        assert!(!is_valid_commit_ref("abc"));
+        assert!(!is_valid_commit_ref("zzzzzzz"));
     }
 }

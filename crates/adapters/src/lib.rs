@@ -10,8 +10,8 @@ pub mod llm;
 pub mod os_macos;
 
 pub use cicd::{
-    map_github_run_state, GitHubActionsAdapter, KeyringSecretStore, GITHUB_KEYCHAIN_ACCOUNT,
-    GITHUB_KEYCHAIN_SERVICE,
+    map_github_run_state, CachedSecretStore, GitHubActionsAdapter, KeyringSecretStore,
+    GITHUB_KEYCHAIN_ACCOUNT, GITHUB_KEYCHAIN_SERVICE,
 };
 pub use config::FsConfigLoader;
 pub use database::TcpWireDbProbeAdapter;
@@ -670,5 +670,138 @@ rosetta: false
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].name, "qwen/qwen3-4b-thinking-2507");
         assert_eq!(models[0].size_vram_bytes, Some(2279153047));
+    }
+
+    #[tokio::test]
+    async fn kill_process_rejects_self_pid_and_protected_pids() {
+        use runline_domain::entities::KillSignal;
+        use runline_domain::ports::PortScannerPort;
+
+        let scanner = MacOsPortScannerAdapter;
+        assert!(scanner
+            .kill_process(std::process::id(), KillSignal::Terminate)
+            .await
+            .is_err());
+        assert!(scanner
+            .kill_process(1, KillSignal::Terminate)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn llm_unload_rejects_leading_hyphen_model_name() {
+        use runline_domain::config::LlmConfig;
+        use runline_domain::entities::LlmProvider;
+        use runline_domain::ports::LlmPort;
+
+        let llm = HttpLocalLlmAdapter::default();
+        let cfg = LlmConfig::default();
+        assert!(llm
+            .unload_model(&cfg, LlmProvider::LmStudio, "--help")
+            .await
+            .is_err());
+        assert!(llm
+            .unload_model(&cfg, LlmProvider::Ollama, "  ")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn ipc_server_rejects_oversized_line_without_oom(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        let (server_end, mut client_end) = UnixStream::pair()?;
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let handle = tokio::spawn(async move {
+            super::ipc::handle_client(server_end, cancel, tx).await;
+        });
+
+        let oversized = vec![b'a'; super::ipc::MAX_IPC_LINE_BYTES + 1024];
+        let _ = client_end.write_all(&oversized).await;
+        let _ = client_end.write_all(b"\n").await;
+        let _ = client_end.flush().await;
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await?;
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn colima_yaml_merge_rejects_injection_and_accepts_valid_sizes() {
+        use runline_domain::entities::{DockerDaemonSettings, DockerResourceUpdate};
+
+        let valid = DockerResourceUpdate {
+            cpus: 4,
+            memory_mb: 8192,
+            swap_mb: 1024,
+            disk_size_mb: 65536,
+            data_folder: String::new(),
+            move_disk_image: false,
+            use_resource_saver: true,
+            resource_saver_timeout_minutes: 5,
+            daemon: DockerDaemonSettings {
+                experimental: true,
+                builder_gc_enabled: true,
+                builder_gc_keep_storage: "20GB".to_string(),
+                default_shm_size: "1.5GiB".to_string(),
+            },
+            update_vm_settings: false,
+            update_daemon_settings: true,
+            restart_after_save: false,
+        };
+        let merged = crate::docker::colima::merge_colima_yaml("cpu: 4\n", &valid);
+        assert!(merged.is_ok());
+
+        for bad_val in [
+            "20GB\"\n  evil: true\n  #\"",
+            "64m\\nfoo",
+            "64mb; rm -rf /",
+            "not-a-size",
+        ] {
+            let mut bad = valid.clone();
+            bad.daemon.builder_gc_keep_storage = bad_val.to_string();
+            assert!(
+                crate::docker::colima::merge_colima_yaml("cpu: 4\n", &bad).is_err(),
+                "expected rejection for {bad_val}"
+            );
+
+            let mut bad_shm = valid.clone();
+            bad_shm.daemon.default_shm_size = bad_val.to_string();
+            assert!(
+                crate::docker::colima::merge_colima_yaml("cpu: 4\n", &bad_shm).is_err(),
+                "expected rejection for shm {bad_val}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_sparse_file_fast_refuses_existing_destination() -> DomainResult<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "runline-sparse-excl-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).map_err(|e| DomainError::Docker(e.to_string()))?;
+
+        let src = root.join("src.raw");
+        let dst = root.join("existing.raw");
+        std::fs::write(&src, b"abc").map_err(|e| DomainError::Docker(e.to_string()))?;
+        std::fs::write(&dst, b"do-not-clobber").map_err(|e| DomainError::Docker(e.to_string()))?;
+
+        let err = crate::docker::settings::copy_sparse_file_fast(&src, &dst, 3);
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read(&dst).map_err(|e| DomainError::Docker(e.to_string()))?,
+            b"do-not-clobber"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }

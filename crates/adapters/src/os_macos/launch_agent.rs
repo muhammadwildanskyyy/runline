@@ -43,7 +43,14 @@ pub struct MacOsLaunchAgentAdapter {
     executable_path: PathBuf,
 }
 
+const INSTALLED_APP_EXECUTABLE: &str = "/Applications/Runline.app/Contents/MacOS/RunlineApp";
+
 impl MacOsLaunchAgentAdapter {
+    /// Builds the default user LaunchAgent adapter targeting `~/Library/LaunchAgents/com.runline.agent.plist`.
+    ///
+    /// When launched from a dev/staging build path outside `/Applications/Runline.app`, prefer the
+    /// installed `/Applications/Runline.app` bundle executable if it exists so Login Items remain valid
+    /// after temporary build directories move or get cleaned up.
     pub fn default_user_agent() -> Self {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -52,9 +59,19 @@ impl MacOsLaunchAgentAdapter {
             .join("Library")
             .join("LaunchAgents")
             .join("com.runline.agent.plist");
-        let executable_path = std::env::current_exe().unwrap_or_else(|_| {
-            PathBuf::from("/Applications/Runline.app/Contents/MacOS/RunlineApp")
-        });
+
+        let installed = PathBuf::from(INSTALLED_APP_EXECUTABLE);
+        let executable_path = match std::env::current_exe() {
+            Ok(exe) => {
+                let in_app_bundle = exe.starts_with("/Applications/Runline.app/");
+                if !in_app_bundle && installed.exists() {
+                    installed
+                } else {
+                    exe
+                }
+            }
+            Err(_) => installed,
+        };
 
         Self {
             plist_path,

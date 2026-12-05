@@ -2,9 +2,9 @@ use async_trait::async_trait;
 
 use crate::config::{AppConfig, DatabasesConfig, GitConfig, LlmConfig, PortsConfig};
 use crate::entities::{
-    ActiveTunnel, CiRepoStatus, Container, ContainerAction, DbHealth, DecodedClip, DirtyGitRepo,
-    DockerResourceSettings, DockerResourceUpdate, KillSignal, LlmModel, LlmProvider, PortProcess,
-    SystemTelemetry,
+    ActiveTunnel, CiRepoStatus, Container, ContainerAction, DatabaseKind, DbHealth, DecodedClip,
+    DirtyGitRepo, DockerResourceSettings, DockerResourceUpdate, KillSignal, LlmModel, LlmProvider,
+    PortProcess, SystemTelemetry,
 };
 use crate::error::DomainResult;
 
@@ -72,6 +72,11 @@ pub trait PortScannerPort: Send + Sync {
 #[async_trait]
 pub trait DbProbePort: Send + Sync {
     async fn probe_all(&self, config: &DatabasesConfig) -> DomainResult<Vec<DbHealth>>;
+    async fn get_connection_uri(
+        &self,
+        config: &DatabasesConfig,
+        kind: DatabaseKind,
+    ) -> DomainResult<String>;
     async fn flush_redis(&self, host: &str, port: u16) -> DomainResult<()>;
 }
 
@@ -112,14 +117,18 @@ pub trait SystemTelemetryPort: Send + Sync {
 }
 
 /// Launches interactive shell or log commands inside a configured terminal app (default: iTerm2).
+#[async_trait]
 pub trait TerminalLauncher: Send + Sync {
-    fn open_command_tab(&self, command: &str) -> DomainResult<()>;
+    async fn open_command_tab(&self, command: &str) -> DomainResult<()>;
 }
 
 /// Secure secret storage port (macOS Keychain via `keyring`).
 pub trait SecretStorePort: Send + Sync {
     fn get_secret(&self, service: &str, account: &str) -> DomainResult<Option<String>>;
     fn set_secret(&self, service: &str, account: &str, secret: &str) -> DomainResult<()>;
+    fn delete_secret(&self, _service: &str, _account: &str) -> DomainResult<()> {
+        Ok(())
+    }
 }
 
 /// Installs/removes the silent background `LaunchAgent` plist.

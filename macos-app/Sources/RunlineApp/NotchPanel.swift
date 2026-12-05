@@ -74,6 +74,8 @@ final class NotchPanel: NSPanel {
             .store(in: &cancellables)
     }
 
+    // Intentionally stay non-activating so opening the HUD/popup never steals focus from the user's editor or terminal.
+    // Inline inputs inside the panel would require switching this dynamically; interactive prompts currently use NSAlert sheets.
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
