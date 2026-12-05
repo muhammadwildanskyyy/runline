@@ -16,6 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenuForClipboardShortcuts()
 
+        if let appIcon = BrandAssets.appIcon {
+            NSApp.applicationIconImage = appIcon
+        }
+
         let store = RunlineStore()
         self.store = store
 
@@ -191,17 +195,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func updateStatusButton(item: NSStatusItem, snapshot: FfiUiSnapshot) {
         guard let button = item.button else { return }
-        let symbolName: String
-        if snapshot.unhealthyContainers > 0 || snapshot.statusLevel == .error {
-            symbolName = "exclamationmark.triangle.fill"
-        } else if snapshot.decodedClip != nil {
-            symbolName = "wand.and.stars"
-        } else {
-            symbolName = "waveform.path.ecg"
-        }
 
-        let icon = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Runline")
-        icon?.isTemplate = true
+        let icon: NSImage?
+        if snapshot.unhealthyContainers > 0 || snapshot.statusLevel == .error {
+            icon = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Runline error")
+            icon?.isTemplate = true
+        } else if snapshot.decodedClip != nil {
+            icon = NSImage(systemSymbolName: "wand.and.stars", accessibilityDescription: "Runline decoded clipboard")
+            icon?.isTemplate = true
+        } else {
+            icon = BrandAssets.menuBarIcon
+                ?? NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "Runline")
+            icon?.isTemplate = true
+        }
         button.image = icon
 
         if let build = snapshot.activeBuild {

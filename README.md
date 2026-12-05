@@ -71,7 +71,7 @@ global hotkey or Apple Events integration) after upgrading.
    ```sh
    make app
    ```
-   This compiles the Rust core (`librunline_core.a`) and CLI (`target/aarch64-apple-darwin/release/runline`), generates Swift UniFFI bindings, and creates `target/macos/Runline.app`.
+   This compiles the Rust core (`librunline_core.a`) and CLI (`target/aarch64-apple-darwin/release/runline`), generates Swift UniFFI bindings, renders the app/menu-bar icons from `assets/`, and creates `target/macos/Runline.app`.
 
 3. **Launch Runline**:
    ```sh

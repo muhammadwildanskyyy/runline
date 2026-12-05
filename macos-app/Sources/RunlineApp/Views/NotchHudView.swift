@@ -15,8 +15,16 @@ struct NotchHudView: View {
                         .contentShape(Circle())
                         .delayedTooltip(overallStatusTooltip)
 
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 12, weight: .semibold))
+                    if let appLogo = BrandAssets.appIcon {
+                        Image(nsImage: appLogo)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 16, height: 16)
+                            .accessibilityLabel("Runline")
+                    } else {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
 
                     if let build = store.snapshot.activeBuild {
                         BuildTimerPill(build: build)

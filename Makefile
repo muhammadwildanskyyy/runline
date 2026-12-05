@@ -8,8 +8,10 @@ APP_BUNDLE := target/macos/Runline.app
 ENTITLEMENTS := $(MACOS_APP_DIR)/Runline.entitlements
 APP_IDENTITY ?=
 CLI_BIN := $(RUST_TARGET_DIR)/runline
+BRAND_ASSETS_DIR := target/brand-assets
+BRAND_ASSETS_STAMP := $(BRAND_ASSETS_DIR)/.stamp
 
-.PHONY: all build rust-build bindings swift-build app release check run clean
+.PHONY: all build rust-build bindings swift-build brand-assets app release check run clean
 
 all: build
 
@@ -36,8 +38,17 @@ swift-build: bindings
 	@mkdir -p target/clang-module-cache
 	cd $(MACOS_APP_DIR) && CLANG_MODULE_CACHE_PATH=$(CURDIR)/target/clang-module-cache swift build -c release --arch arm64 --disable-sandbox
 
-app: swift-build
+$(BRAND_ASSETS_STAMP): assets/logo.png assets/icon.png scripts/generate-brand-assets.sh scripts/render-brand-assets.swift
+	./scripts/generate-brand-assets.sh $(BRAND_ASSETS_DIR)
+	@touch $(BRAND_ASSETS_STAMP)
+
+brand-assets: $(BRAND_ASSETS_STAMP)
+
+app: swift-build brand-assets
 	@mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources
+	cp $(BRAND_ASSETS_DIR)/AppIcon.icns $(APP_BUNDLE)/Contents/Resources/AppIcon.icns
+	cp $(BRAND_ASSETS_DIR)/MenuBarIcon.png $(APP_BUNDLE)/Contents/Resources/MenuBarIcon.png
+	cp $(BRAND_ASSETS_DIR)/MenuBarIcon@2x.png $(APP_BUNDLE)/Contents/Resources/MenuBarIcon@2x.png
 	BIN_DIR=$$(cd $(MACOS_APP_DIR) && CLANG_MODULE_CACHE_PATH=$(CURDIR)/target/clang-module-cache swift build -c release --arch arm64 --disable-sandbox --show-bin-path) && \
 		cp "$$BIN_DIR/RunlineApp" $(APP_BUNDLE)/Contents/MacOS/RunlineApp
 	printf '%s\n' \
@@ -48,6 +59,7 @@ app: swift-build
 		'  <key>CFBundleDevelopmentRegion</key><string>en</string>' \
 		'  <key>CFBundleExecutable</key><string>RunlineApp</string>' \
 		'  <key>CFBundleIdentifier</key><string>com.runline.app</string>' \
+		'  <key>CFBundleIconFile</key><string>AppIcon</string>' \
 		'  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>' \
 		'  <key>CFBundleName</key><string>Runline</string>' \
 		'  <key>CFBundlePackageType</key><string>APPL</string>' \
