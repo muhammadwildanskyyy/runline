@@ -1,6 +1,6 @@
 cask "runline" do
   version "0.1.0"
-  sha256 "2117d4df7f75d43f97857e55b34a019f401c67f586dc57b0c900c3734fb39d36"
+  sha256 "1500451d61930a2d5e5c04650684e49ef3fe447d04593bac8fbe35c080f84c9d"
 
   url "https://github.com/muhammadwildanskyyy/runline/releases/download/v#{version}/Runline-v#{version}-arm64.zip",
       verified: "github.com/muhammadwildanskyyy/runline/"
