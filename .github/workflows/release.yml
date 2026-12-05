@@ -74,9 +74,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          TAP_DIR="${RUNNER_TEMP}/homebrew-tap"
+          TAP_DIR="${RUNNER_TEMP}/homebrew-runline"
           rm -rf "${TAP_DIR}"
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/muhammadwildanskyyy/homebrew-tap.git" "${TAP_DIR}"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/muhammadwildanskyyy/homebrew-runline.git" "${TAP_DIR}"
 
           mkdir -p "${TAP_DIR}/Casks"
           sed \
