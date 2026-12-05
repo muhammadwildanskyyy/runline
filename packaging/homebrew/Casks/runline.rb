@@ -17,7 +17,7 @@ cask "runline" do
   # downloaded archive arrives with the quarantine flag. Clear it automatically
   # so a single `brew install --cask` results in a runnable app.
   postflight_steps do
-    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{appdir}/Runline.app"]
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{appdir}}/Runline.app"]
   end
 
   zap trash: [
