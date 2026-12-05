@@ -27,7 +27,7 @@ core, and the `runline` CLI. No Rust, Cargo, Swift, or Xcode installation is
 required on the target Mac.
 
 ```sh
-brew install --cask muhammadwildanskyyy/tap/runline
+brew install --cask muhammadwildanskyyy/runline/runline
 ```
 
 This installs `Runline.app` into `/Applications`, exposes the bundled CLI as
