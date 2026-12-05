@@ -4,6 +4,22 @@
 
 ---
 
+## Screenshots
+
+Screenshots from the Runline notch HUD. Click any image to open it at full size.
+
+| Git & CI | Docker |
+| :---: | :---: |
+| <a href="assets/GitandCi.png"><img src="assets/GitandCi.png" alt="Runline Git and CI tab" width="420" /></a> | <a href="assets/docker.png"><img src="assets/docker.png" alt="Runline Docker tab" width="420" /></a> |
+| **GitHub Actions, Vercel, dirty files, unpushed commits.** | **Live container resources, logs, shells, and actions.** |
+
+| Ports & DB | System & LLM |
+| :---: | :---: |
+| <a href="assets/Port%20and%20db.png"><img src="assets/Port%20and%20db.png" alt="Runline Ports and DB tab" width="420" /></a> | <a href="assets/llm.png"><img src="assets/llm.png" alt="Runline System and LLM tab" width="420" /></a> |
+| **Listening ports, tunnels, and database health.** | **Memory pressure, power state, and local LLM controls.** |
+
+---
+
 ## 1. Requirements
 
 - **OS**: macOS 14.0 (Sonoma) or newer on **Apple Silicon (`arm64`)**
