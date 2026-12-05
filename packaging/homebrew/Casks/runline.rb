@@ -2,14 +2,13 @@ cask "runline" do
   version "0.1.0"
   sha256 "1500451d61930a2d5e5c04650684e49ef3fe447d04593bac8fbe35c080f84c9d"
 
-  url "https://github.com/muhammadwildanskyyy/runline/releases/download/v#{version}/Runline-v#{version}-arm64.zip",
-      verified: "github.com/muhammadwildanskyyy/runline/"
+  url "https://github.com/muhammadwildanskyyy/runline/releases/download/v#{version}/Runline-v#{version}-arm64.zip"
   name "Runline"
   desc "macOS notch HUD and CLI for local runtime and CI pipeline monitoring"
   homepage "https://github.com/muhammadwildanskyyy/runline"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "Runline.app"
   binary "#{appdir}/Runline.app/Contents/MacOS/runline-cli", target: "runline"
@@ -17,10 +16,8 @@ cask "runline" do
   # The app and CLI are ad-hoc signed (no Developer ID / notarization), so the
   # downloaded archive arrives with the quarantine flag. Clear it automatically
   # so a single `brew install --cask` results in a runnable app.
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Runline.app"],
-                   sudo: false
+  postflight_steps do
+    run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{appdir}/Runline.app"]
   end
 
   zap trash: [
