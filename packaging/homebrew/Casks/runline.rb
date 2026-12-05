@@ -4,7 +4,7 @@ cask "runline" do
 
   url "https://github.com/muhammadwildanskyyy/runline/releases/download/v#{version}/Runline-v#{version}-arm64.zip"
   name "Runline"
-  desc "macOS notch HUD and CLI for local runtime and CI pipeline monitoring"
+  desc "Notch HUD and CLI for local runtime and CI pipeline monitoring"
   homepage "https://github.com/muhammadwildanskyyy/runline"
 
   depends_on arch: :arm64
@@ -21,13 +21,13 @@ cask "runline" do
   end
 
   zap trash: [
-    "~/Library/LaunchAgents/com.runline.agent.plist",
+    "~/.config/runline",
     "~/Library/Application Support/Runline",
-    "~/Library/Logs/Runline",
     "~/Library/Caches/com.runline.app",
+    "~/Library/LaunchAgents/com.runline.agent.plist",
+    "~/Library/Logs/Runline",
     "~/Library/Preferences/com.runline.app.plist",
     "~/Library/Saved Application State/com.runline.app.savedState",
-    "~/.config/runline",
   ]
 
   caveats <<~EOS
