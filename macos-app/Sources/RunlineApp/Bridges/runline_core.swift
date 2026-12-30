@@ -1956,6 +1956,7 @@ public struct FfiDockerResourceSettings: Equatable, Hashable {
     public var memoryMb: UInt64
     public var swapMb: UInt64
     public var diskSizeMb: UInt64
+    public var colimaHome: String
     public var dataFolder: String
     public var useResourceSaver: Bool
     public var resourceSaverTimeoutMinutes: UInt32
@@ -1966,7 +1967,7 @@ public struct FfiDockerResourceSettings: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(runtime: FfiDockerRuntimeKind, engineAvailable: Bool, serverVersion: String, dockerRootDir: String, hostCpus: UInt32, hostMemoryMb: UInt64, activeCpus: UInt32, activeMemoryMb: UInt64, cpus: UInt32, memoryMb: UInt64, swapMb: UInt64, diskSizeMb: UInt64, dataFolder: String, useResourceSaver: Bool, resourceSaverTimeoutMinutes: UInt32, vmSettingsWritable: Bool, vmSettingsStatus: String, daemon: FfiDockerDaemonSettings, diskUsage: FfiDockerDiskUsage?) {
+    public init(runtime: FfiDockerRuntimeKind, engineAvailable: Bool, serverVersion: String, dockerRootDir: String, hostCpus: UInt32, hostMemoryMb: UInt64, activeCpus: UInt32, activeMemoryMb: UInt64, cpus: UInt32, memoryMb: UInt64, swapMb: UInt64, diskSizeMb: UInt64, colimaHome: String, dataFolder: String, useResourceSaver: Bool, resourceSaverTimeoutMinutes: UInt32, vmSettingsWritable: Bool, vmSettingsStatus: String, daemon: FfiDockerDaemonSettings, diskUsage: FfiDockerDiskUsage?) {
         self.runtime = runtime
         self.engineAvailable = engineAvailable
         self.serverVersion = serverVersion
@@ -1979,6 +1980,7 @@ public struct FfiDockerResourceSettings: Equatable, Hashable {
         self.memoryMb = memoryMb
         self.swapMb = swapMb
         self.diskSizeMb = diskSizeMb
+        self.colimaHome = colimaHome
         self.dataFolder = dataFolder
         self.useResourceSaver = useResourceSaver
         self.resourceSaverTimeoutMinutes = resourceSaverTimeoutMinutes
@@ -2016,6 +2018,7 @@ public struct FfiConverterTypeFfiDockerResourceSettings: FfiConverterRustBuffer 
                 memoryMb: FfiConverterUInt64.read(from: &buf), 
                 swapMb: FfiConverterUInt64.read(from: &buf), 
                 diskSizeMb: FfiConverterUInt64.read(from: &buf), 
+                colimaHome: FfiConverterString.read(from: &buf), 
                 dataFolder: FfiConverterString.read(from: &buf), 
                 useResourceSaver: FfiConverterBool.read(from: &buf), 
                 resourceSaverTimeoutMinutes: FfiConverterUInt32.read(from: &buf), 
@@ -2039,6 +2042,7 @@ public struct FfiConverterTypeFfiDockerResourceSettings: FfiConverterRustBuffer 
         FfiConverterUInt64.write(value.memoryMb, into: &buf)
         FfiConverterUInt64.write(value.swapMb, into: &buf)
         FfiConverterUInt64.write(value.diskSizeMb, into: &buf)
+        FfiConverterString.write(value.colimaHome, into: &buf)
         FfiConverterString.write(value.dataFolder, into: &buf)
         FfiConverterBool.write(value.useResourceSaver, into: &buf)
         FfiConverterUInt32.write(value.resourceSaverTimeoutMinutes, into: &buf)
@@ -2070,6 +2074,7 @@ public struct FfiDockerResourceUpdate: Equatable, Hashable {
     public var memoryMb: UInt64
     public var swapMb: UInt64
     public var diskSizeMb: UInt64
+    public var colimaHome: String
     public var dataFolder: String
     public var moveDiskImage: Bool
     public var useResourceSaver: Bool
@@ -2081,11 +2086,12 @@ public struct FfiDockerResourceUpdate: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(cpus: UInt32, memoryMb: UInt64, swapMb: UInt64, diskSizeMb: UInt64, dataFolder: String, moveDiskImage: Bool, useResourceSaver: Bool, resourceSaverTimeoutMinutes: UInt32, daemon: FfiDockerDaemonSettings, updateVmSettings: Bool, updateDaemonSettings: Bool, restartAfterSave: Bool) {
+    public init(cpus: UInt32, memoryMb: UInt64, swapMb: UInt64, diskSizeMb: UInt64, colimaHome: String, dataFolder: String, moveDiskImage: Bool, useResourceSaver: Bool, resourceSaverTimeoutMinutes: UInt32, daemon: FfiDockerDaemonSettings, updateVmSettings: Bool, updateDaemonSettings: Bool, restartAfterSave: Bool) {
         self.cpus = cpus
         self.memoryMb = memoryMb
         self.swapMb = swapMb
         self.diskSizeMb = diskSizeMb
+        self.colimaHome = colimaHome
         self.dataFolder = dataFolder
         self.moveDiskImage = moveDiskImage
         self.useResourceSaver = useResourceSaver
@@ -2116,6 +2122,7 @@ public struct FfiConverterTypeFfiDockerResourceUpdate: FfiConverterRustBuffer {
                 memoryMb: FfiConverterUInt64.read(from: &buf), 
                 swapMb: FfiConverterUInt64.read(from: &buf), 
                 diskSizeMb: FfiConverterUInt64.read(from: &buf), 
+                colimaHome: FfiConverterString.read(from: &buf), 
                 dataFolder: FfiConverterString.read(from: &buf), 
                 moveDiskImage: FfiConverterBool.read(from: &buf), 
                 useResourceSaver: FfiConverterBool.read(from: &buf), 
@@ -2132,6 +2139,7 @@ public struct FfiConverterTypeFfiDockerResourceUpdate: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.memoryMb, into: &buf)
         FfiConverterUInt64.write(value.swapMb, into: &buf)
         FfiConverterUInt64.write(value.diskSizeMb, into: &buf)
+        FfiConverterString.write(value.colimaHome, into: &buf)
         FfiConverterString.write(value.dataFolder, into: &buf)
         FfiConverterBool.write(value.moveDiskImage, into: &buf)
         FfiConverterBool.write(value.useResourceSaver, into: &buf)

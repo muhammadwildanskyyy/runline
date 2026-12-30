@@ -9,6 +9,7 @@ use crate::error::{DomainError, DomainResult};
 #[serde(default)]
 pub struct AppConfig {
     pub general: GeneralConfig,
+    pub docker: DockerConfig,
     pub ports: PortsConfig,
     pub databases: DatabasesConfig,
     pub llm: LlmConfig,
@@ -93,6 +94,12 @@ impl Default for GeneralConfig {
             idle_container_battery_hours: 2,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockerConfig {
+    pub colima_home: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

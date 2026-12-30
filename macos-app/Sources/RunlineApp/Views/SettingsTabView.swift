@@ -258,6 +258,52 @@ struct SettingsTabView: View {
                     .disabled(!settings.vmSettingsWritable || store.isApplyingDockerSettings)
             }
 
+            // Colima Home Directory (COLIMA_HOME)
+            if isColima {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Colima Home (COLIMA_HOME)")
+                            .font(.system(size: 11, weight: .medium))
+                        Spacer()
+                        if store.draftColimaHome.hasPrefix("/Volumes/") {
+                            Text("External Volume")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(.cyan)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(store.draftColimaHome.isEmpty ? "Not detected" : store.draftColimaHome)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.2), in: RoundedRectangle(cornerRadius: 5))
+                            .help(store.draftColimaHome)
+
+                        Button("Browse…") {
+                            store.browseColimaHome()
+                        }
+                        .buttonStyle(TactileButtonStyle())
+                        .disabled(!settings.vmSettingsWritable || store.isApplyingDockerSettings)
+                        .delayedTooltip("Choose COLIMA_HOME folder for storing Colima config, VM disk, and Docker data")
+                    }
+
+                    if store.draftColimaHome != settings.colimaHome, !store.draftColimaHome.isEmpty {
+                        Toggle(
+                            "Migrate existing Colima data if destination is empty",
+                            isOn: $store.draftMoveDiskImage
+                        )
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.cyan)
+                        .disabled(store.isApplyingDockerSettings)
+                    }
+                }
+            }
+
             // Disk Image Location (Docker Desktop dataFolder / Colima Lima datadisk)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -291,7 +337,8 @@ struct SettingsTabView: View {
                     .delayedTooltip("Choose destination folder for storing the virtual disk (\(isColima ? "datadisk" : "Docker.raw"))")
                 }
 
-                if store.draftDataFolder != settings.dataFolder, !store.draftDataFolder.isEmpty {
+                let colimaHomeChanged = isColima && store.draftColimaHome != settings.colimaHome
+                if !colimaHomeChanged, store.draftDataFolder != settings.dataFolder, !store.draftDataFolder.isEmpty {
                     Toggle(
                         isColima ? "Move existing datadisk to new location" : "Move existing Docker.raw to new location",
                         isOn: $store.draftMoveDiskImage
@@ -334,17 +381,31 @@ struct SettingsTabView: View {
                     Spacer()
 
                     if store.isApplyingDockerSettings {
+                        let movingColimaHome = isColima && store.draftColimaHome != settings.colimaHome
+                        let movingDisk = store.draftDataFolder != settings.dataFolder && store.draftMoveDiskImage
                         HStack(spacing: 5) {
                             SpinnerCircleView(size: 13)
                             Text(
-                                (store.draftDataFolder != settings.dataFolder && store.draftMoveDiskImage)
-                                    ? "Moving sparse disk & restarting…"
-                                    : "Applying & restarting…"
+                                movingColimaHome
+                                    ? "Updating Colima home & restarting…"
+                                    : (movingDisk ? "Moving sparse disk & restarting…" : "Applying & restarting…")
                             )
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                         }
                     } else {
+                        if isColima {
+                            Button("Save") {
+                                store.saveDockerResourceSettings(
+                                    updateVm: true,
+                                    updateDaemon: store.hasDaemonSettingsChanges,
+                                    restartAfter: false
+                                )
+                            }
+                            .buttonStyle(TactileButtonStyle())
+                            .disabled(!vmDirty)
+                            .delayedTooltip("Save Colima home and VM configuration without restarting")
+                        }
                         Button("Apply & Restart \(runtimeName)") {
                             store.saveDockerResourceSettings(
                                 updateVm: true,
@@ -354,7 +415,7 @@ struct SettingsTabView: View {
                         }
                         .buttonStyle(TactileButtonStyle(prominent: true))
                         .disabled(!vmDirty)
-                        .delayedTooltip("Save VM resource changes, relocate disk if changed, and restart \(runtimeName)")
+                        .delayedTooltip("Save VM resource changes, relocate disk/home if changed, and restart \(runtimeName)")
                     }
                 }
             }

@@ -69,6 +69,7 @@ final class RunlineStore: ObservableObject {
     @Published var draftMemoryMb: Double = 4096
     @Published var draftSwapMb: Double = 1024
     @Published var draftDiskGb: Double = 64
+    @Published var draftColimaHome: String = ""
     @Published var draftDataFolder: String = ""
     @Published var draftMoveDiskImage: Bool = true
     @Published var draftResourceSaver: Bool = true
@@ -608,6 +609,7 @@ final class RunlineStore: ObservableObject {
         draftMemoryMb = Double(max(1024, loaded.memoryMb))
         draftSwapMb = Double(loaded.swapMb)
         draftDiskGb = Double(max(16, loaded.diskSizeMb / 1024))
+        draftColimaHome = loaded.colimaHome
         draftDataFolder = loaded.dataFolder
         draftMoveDiskImage = true
         draftResourceSaver = loaded.useResourceSaver
@@ -632,6 +634,12 @@ final class RunlineStore: ObservableObject {
         let baselineDiskGb = max(16, settings.diskSizeMb / 1024)
         let currentDiskGb = UInt64(max(16, Int(draftDiskGb.rounded())))
         if currentDiskGb != baselineDiskGb { return true }
+
+        if settings.runtime == .colima {
+            let baselineColimaHome = settings.colimaHome.trimmingCharacters(in: .whitespacesAndNewlines)
+            let currentColimaHome = draftColimaHome.trimmingCharacters(in: .whitespacesAndNewlines)
+            if currentColimaHome != baselineColimaHome { return true }
+        }
 
         let baselineFolder = settings.dataFolder.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentFolder = draftDataFolder.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -678,6 +686,7 @@ final class RunlineStore: ObservableObject {
         draftMemoryMb = Double(max(1024, settings.memoryMb))
         draftSwapMb = Double(settings.swapMb)
         draftDiskGb = Double(max(16, settings.diskSizeMb / 1024))
+        draftColimaHome = settings.colimaHome
         draftDataFolder = settings.dataFolder
         draftMoveDiskImage = true
         draftResourceSaver = settings.useResourceSaver
@@ -714,6 +723,7 @@ final class RunlineStore: ObservableObject {
             memoryMb: UInt64(max(1024, Int(draftMemoryMb.rounded()))),
             swapMb: UInt64(max(0, Int(draftSwapMb.rounded()))),
             diskSizeMb: UInt64(max(16, Int(draftDiskGb.rounded()))) * 1024,
+            colimaHome: draftColimaHome,
             dataFolder: draftDataFolder,
             moveDiskImage: draftMoveDiskImage,
             useResourceSaver: draftResourceSaver,
@@ -820,6 +830,38 @@ final class RunlineStore: ObservableObject {
                 store.showToast("Updated '\(name)': \(cpuText) • \(memText)")
             }
         )
+    }
+
+    func browseColimaHome() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Colima Home (COLIMA_HOME)"
+        panel.message = "Select the folder where Colima stores its configuration, VM disk, and Docker data (e.g. /Volumes/ssd_mini/colima_home or ~/.colima)."
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+
+        let initialPath = draftColimaHome.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !initialPath.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: initialPath)
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let selected = panel.url else { return }
+
+        let previousHome = draftColimaHome.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newHome = selected.path
+        draftColimaHome = newHome
+
+        // Keep the displayed Disk Image Location synced when it was inside the previous Colima Home.
+        if !previousHome.isEmpty, draftDataFolder.hasPrefix(previousHome) {
+            let suffix = String(draftDataFolder.dropFirst(previousHome.count))
+            draftDataFolder = newHome + suffix
+        } else if draftDataFolder.isEmpty {
+            draftDataFolder = URL(fileURLWithPath: newHome)
+                .appendingPathComponent("_lima/_disks/colima")
+                .path
+        }
     }
 
     func browseDockerDiskLocation() {

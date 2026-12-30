@@ -407,7 +407,8 @@ fn detect_runtime_kind(home: Option<&Path>, active_os: &str) -> DockerRuntimeKin
         return DockerRuntimeKind::DockerDesktop;
     }
     if let Some(home_dir) = home {
-        if home_dir.join(".colima").exists()
+        if colima::load_saved_colima_home(home_dir).is_some()
+            || home_dir.join(".colima").exists()
             || home_dir.join(".config/colima").exists()
             || std::env::var_os("COLIMA_HOME").is_some()
         {
@@ -601,6 +602,7 @@ fn collect_local_host_and_vm_settings(
         memory_mb,
         swap_mb,
         disk_size_mb,
+        colima_home,
         data_folder,
         use_resource_saver,
         resource_saver_timeout_minutes,
@@ -618,6 +620,7 @@ fn collect_local_host_and_vm_settings(
                 config.memory_mb,
                 config.swap_mb,
                 config.disk_size_mb,
+                String::new(),
                 if config.data_folder.is_empty() {
                     active_disk_folder
                 } else {
@@ -634,6 +637,7 @@ fn collect_local_host_and_vm_settings(
                 fallback_mem,
                 1024,
                 65_536,
+                String::new(),
                 active_disk_folder,
                 true,
                 5,
@@ -649,6 +653,7 @@ fn collect_local_host_and_vm_settings(
                 fallback_mem,
                 1024,
                 65_536,
+                String::new(),
                 active_disk_folder,
                 true,
                 5,
@@ -672,6 +677,7 @@ fn collect_local_host_and_vm_settings(
         memory_mb,
         swap_mb,
         disk_size_mb,
+        colima_home,
         data_folder,
         use_resource_saver,
         resource_saver_timeout_minutes,
@@ -979,6 +985,7 @@ fn collect_colima_resource_fields(
     u64,
     u64,
     String,
+    String,
     bool,
     u32,
     bool,
@@ -992,6 +999,7 @@ fn collect_colima_resource_fields(
             0,
             61_440,
             String::new(),
+            String::new(),
             false,
             0,
             false,
@@ -1001,6 +1009,7 @@ fn collect_colima_resource_fields(
     };
 
     let colima_home = colima::resolve_colima_home(home_dir);
+    let colima_home_str = colima_home.display().to_string();
     let profile = colima::resolve_colima_profile(home_dir);
     let yaml_path = colima::colima_yaml_path(&colima_home, &profile);
     let disk_folder = colima::detect_colima_disk_folder(&colima_home, &profile);
@@ -1013,6 +1022,7 @@ fn collect_colima_resource_fields(
                 vm.memory_mb,
                 0,
                 vm.disk_size_mb,
+                colima_home_str,
                 disk_folder,
                 false,
                 0,
@@ -1026,6 +1036,7 @@ fn collect_colima_resource_fields(
             fallback_mem,
             0,
             61_440,
+            colima_home_str,
             disk_folder,
             false,
             0,
@@ -1072,56 +1083,155 @@ fn relocate_docker_raw(old_folder: &Path, new_folder: &Path) -> DomainResult<()>
 }
 
 fn apply_colima_settings_to_disk(home: &Path, update: &DockerResourceUpdate) -> DomainResult<()> {
-    let colima_home = colima::resolve_colima_home(home);
+    let current_colima_home = colima::resolve_colima_home(home);
     let profile = colima::resolve_colima_profile(home);
-    let yaml_path = colima::colima_yaml_path(&colima_home, &profile);
 
-    let existing_raw = std::fs::read_to_string(&yaml_path).unwrap_or_default();
-    let merged_yaml = colima::merge_colima_yaml(&existing_raw, update)?;
+    let requested_colima_home = update.colima_home.trim();
+    let target_colima_home = if requested_colima_home.is_empty() {
+        current_colima_home.clone()
+    } else {
+        let expanded = expand_tilde_path(requested_colima_home, home);
+        validate_destination_folder(&expanded)?;
+        expanded
+    };
+    let colima_home_changed = target_colima_home != current_colima_home;
+
+    if colima_home_changed
+        && (target_colima_home.starts_with(&current_colima_home)
+            || current_colima_home.starts_with(&target_colima_home))
+    {
+        return Err(DomainError::Docker(format!(
+            "cannot move Colima home between overlapping directories ({} -> {})",
+            current_colima_home.display(),
+            target_colima_home.display()
+        )));
+    }
+
+    let old_yaml_path = colima::colima_yaml_path(&current_colima_home, &profile);
+    let old_yaml_exists = old_yaml_path.exists();
+    let target_has_existing = colima::colima_home_has_instance(&target_colima_home, &profile);
 
     let target_folder = update.data_folder.trim();
-    let new_folder_opt = if update.update_vm_settings && !target_folder.is_empty() {
-        let expanded = expand_tilde_path(target_folder, home);
-        validate_destination_folder(&expanded)?;
-        Some(expanded)
+    let new_folder_opt =
+        if !colima_home_changed && update.update_vm_settings && !target_folder.is_empty() {
+            let expanded = expand_tilde_path(target_folder, home);
+            validate_destination_folder(&expanded)?;
+            Some(expanded)
+        } else {
+            None
+        };
+
+    let mut effective_update = update.clone();
+    let yaml_path = colima::colima_yaml_path(&target_colima_home, &profile);
+    let mut should_write_yaml = true;
+
+    if colima_home_changed && target_has_existing {
+        let existing_target_raw = std::fs::read_to_string(&yaml_path).unwrap_or_default();
+        if !old_yaml_exists {
+            // Switching from an uninitialized home to an existing Colima home:
+            // preserve the destination's colima.yaml VM settings unless daemon settings changed.
+            if !update.update_daemon_settings {
+                should_write_yaml = false;
+            } else {
+                effective_update.update_vm_settings = false;
+            }
+        } else if !existing_target_raw.trim().is_empty() {
+            let (target_vm, _) = colima::parse_colima_yaml(
+                &existing_target_raw,
+                effective_update.cpus.max(1),
+                effective_update.memory_mb.max(1024),
+            );
+            if effective_update.disk_size_mb < target_vm.disk_size_mb {
+                effective_update.disk_size_mb = target_vm.disk_size_mb;
+            }
+        }
+    }
+
+    // Pre-validate YAML merge before stopping Colima when editing an existing yaml in place.
+    let prevalidated_yaml = if should_write_yaml && (!colima_home_changed || target_has_existing) {
+        let existing_raw = std::fs::read_to_string(&yaml_path).unwrap_or_default();
+        Some(colima::merge_colima_yaml(&existing_raw, &effective_update)?)
     } else {
         None
     };
 
     let mut stopped_for_apply = false;
-    if update.restart_after_save {
-        let _ = colima::control_colima_cli(&profile, ContainerAction::Stop);
+    if update.restart_after_save || colima_home_changed {
+        let _ = colima::control_colima_cli(&current_colima_home, &profile, ContainerAction::Stop);
         stopped_for_apply = true;
     }
 
-    if update.update_vm_settings && update.move_disk_image {
-        if let Some(ref new_folder) = new_folder_opt {
-            if let Err(err) = colima::relocate_colima_datadisk(&colima_home, &profile, new_folder) {
+    if colima_home_changed {
+        if !target_has_existing
+            && update.move_disk_image
+            && colima::colima_home_has_instance(&current_colima_home, &profile)
+        {
+            if let Err(err) =
+                colima::relocate_colima_home(&current_colima_home, &target_colima_home)
+            {
                 if stopped_for_apply {
-                    let _ = colima::control_colima_cli(&profile, ContainerAction::Start);
+                    let _ = colima::control_colima_cli(
+                        &current_colima_home,
+                        &profile,
+                        ContainerAction::Start,
+                    );
+                }
+                return Err(err);
+            }
+        }
+        colima::save_colima_home_preference(home, &target_colima_home)?;
+    }
+
+    if !colima_home_changed && update.update_vm_settings && update.move_disk_image {
+        if let Some(ref new_folder) = new_folder_opt {
+            if let Err(err) =
+                colima::relocate_colima_datadisk(&target_colima_home, &profile, new_folder)
+            {
+                if stopped_for_apply {
+                    let _ = colima::control_colima_cli(
+                        &target_colima_home,
+                        &profile,
+                        ContainerAction::Start,
+                    );
                 }
                 return Err(err);
             }
         }
     }
 
-    if let Some(parent) = yaml_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            DomainError::Docker(format!("failed to create {}: {err}", parent.display()))
-        })?;
-    }
-    if let Err(err) = std::fs::write(&yaml_path, merged_yaml) {
-        if stopped_for_apply {
-            let _ = colima::control_colima_cli(&profile, ContainerAction::Start);
+    if should_write_yaml {
+        let merged_yaml = match prevalidated_yaml {
+            Some(yaml) => yaml,
+            None => {
+                let existing_raw = std::fs::read_to_string(&yaml_path).unwrap_or_default();
+                colima::merge_colima_yaml(&existing_raw, &effective_update)?
+            }
+        };
+
+        if let Some(parent) = yaml_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                DomainError::Docker(format!("failed to create {}: {err}", parent.display()))
+            })?;
         }
-        return Err(DomainError::Docker(format!(
-            "failed to write {}: {err}",
-            yaml_path.display()
-        )));
+        if let Err(err) = std::fs::write(&yaml_path, merged_yaml) {
+            if stopped_for_apply {
+                let _ = colima::control_colima_cli(
+                    &target_colima_home,
+                    &profile,
+                    ContainerAction::Start,
+                );
+            }
+            return Err(DomainError::Docker(format!(
+                "failed to write {}: {err}",
+                yaml_path.display()
+            )));
+        }
     }
 
     if update.restart_after_save {
-        colima::control_colima_cli(&profile, ContainerAction::Start)?;
+        colima::control_colima_cli(&target_colima_home, &profile, ContainerAction::Start)?;
+    } else if colima_home_changed {
+        colima::sync_colima_docker_context(&target_colima_home, &profile);
     }
 
     Ok(())
@@ -1293,7 +1403,7 @@ pub(crate) fn enriched_path_env() -> String {
     }
 }
 
-fn find_docker_cli() -> &'static str {
+pub(crate) fn find_docker_cli() -> &'static str {
     let bundled = "/Applications/Docker.app/Contents/Resources/bin/docker";
     if Path::new(bundled).exists() {
         bundled
@@ -1309,11 +1419,12 @@ fn find_docker_cli() -> &'static str {
 pub fn control_docker_desktop_cli(action: ContainerAction) -> DomainResult<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if detect_runtime_kind(home.as_deref(), "") == DockerRuntimeKind::Colima {
-        let profile = home
+        let home_dir = home
             .as_deref()
-            .map(colima::resolve_colima_profile)
-            .unwrap_or_else(|| "default".to_string());
-        return colima::control_colima_cli(&profile, action);
+            .ok_or_else(|| DomainError::Docker("HOME environment variable unavailable".into()))?;
+        let colima_home = colima::resolve_colima_home(home_dir);
+        let profile = colima::resolve_colima_profile(home_dir);
+        return colima::control_colima_cli(&colima_home, &profile, action);
     }
 
     let subcmd = match action {

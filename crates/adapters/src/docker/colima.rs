@@ -2,20 +2,129 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use runline_domain::entities::{ContainerAction, DockerDaemonSettings, DockerResourceUpdate};
+use runline_domain::ports::ConfigPort;
 use runline_domain::{DomainError, DomainResult};
 
+use crate::config::FsConfigLoader;
+
 use super::settings::{
-    enriched_path_env, expand_tilde_path, move_sparse_file_safely, validate_destination_folder,
-    DockerDesktopVmConfig,
+    enriched_path_env, expand_tilde_path, find_docker_cli, move_sparse_file_safely,
+    validate_destination_folder, DockerDesktopVmConfig,
 };
 
-/// Resolves the Colima home directory (`$COLIMA_HOME`, `~/.colima`, or `~/.config/colima`).
+/// Loads an explicitly saved `docker.colima_home` override from `~/.config/runline/config.toml`.
+pub fn load_saved_colima_home(home: &Path) -> Option<PathBuf> {
+    let cfg_path = home.join(".config").join("runline").join("config.toml");
+    let loader = FsConfigLoader::with_path(cfg_path);
+    let cfg = loader.load_config().ok()?;
+    let raw = cfg.docker.colima_home?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(expand_tilde_path(trimmed, home))
+}
+
+/// Persists the user's chosen `COLIMA_HOME` into `~/.config/runline/config.toml`.
+pub fn save_colima_home_preference(home: &Path, colima_home: &Path) -> DomainResult<()> {
+    let cfg_path = home.join(".config").join("runline").join("config.toml");
+    let loader = FsConfigLoader::with_path(cfg_path);
+    let mut cfg = loader.load_config().unwrap_or_default();
+    cfg.docker.colima_home = Some(colima_home.display().to_string());
+    loader.save_config(&cfg)
+}
+
+/// Extracts `<colima_home>` from a Colima Docker socket path such as
+/// `/Volumes/ssd_mini/colima_home/default/docker.sock` or `/Volumes/ssd_mini/colima_home/docker.sock`.
+pub fn infer_colima_home_from_socket_path(socket_path: &str, profile: &str) -> Option<PathBuf> {
+    let path = Path::new(socket_path.trim());
+    if path.file_name().and_then(|n| n.to_str()) != Some("docker.sock") {
+        return None;
+    }
+    let parent = path.parent()?;
+    let expected_profile = if profile.is_empty() {
+        "default"
+    } else {
+        profile
+    };
+    if parent.file_name().and_then(|n| n.to_str()) == Some(expected_profile) {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    if parent.join("_lima").exists() || parent.join(expected_profile).exists() {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+/// Extracts `<colima_home>` from a running `limactl hostagent --socket <colima_home>/_lima/...` command line.
+pub fn parse_colima_home_from_limactl_cmd(cmd_line: &str) -> Option<PathBuf> {
+    if !cmd_line.contains("limactl") || !cmd_line.contains("hostagent") {
+        return None;
+    }
+    let (_, after) = cmd_line.split_once(" --socket ")?;
+    let (prefix, _) = after.split_once("/_lima/")?;
+    let trimmed = prefix.trim();
+    if trimmed.starts_with('/') && !trimmed.is_empty() {
+        Some(PathBuf::from(trimmed))
+    } else {
+        None
+    }
+}
+
+fn detect_colima_home_from_docker_context(home: &Path) -> Option<PathBuf> {
+    let config_path = home.join(".docker").join("config.json");
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let ctx = val.get("currentContext")?.as_str()?.trim();
+    let profile = if ctx == "colima" {
+        "default"
+    } else {
+        let rest = ctx.strip_prefix("colima-")?;
+        if rest.is_empty() {
+            return None;
+        }
+        rest
+    };
+
+    let sock = super::resolve_docker_context_socket(home)?;
+    infer_colima_home_from_socket_path(&sock, profile)
+}
+
+fn detect_colima_home_from_running_process() -> Option<PathBuf> {
+    let out = Command::new("ps")
+        .args(["-ax", "-o", "args="])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(found) = parse_colima_home_from_limactl_cmd(line) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Resolves the active Colima home directory in priority order:
+/// 1. Saved Runline preference (`~/.config/runline/config.toml` -> `docker.colima_home`)
+/// 2. `$COLIMA_HOME` environment variable
+/// 3. Active Colima Docker context socket (`~/.docker/contexts/meta/*/meta.json`)
+/// 4. Running `limactl hostagent` process socket path
+/// 5. `~/.colima`, `~/.config/colima`, or fallback `~/.colima`
 pub fn resolve_colima_home(home: &Path) -> PathBuf {
+    if let Some(saved) = load_saved_colima_home(home) {
+        return saved;
+    }
     if let Ok(env_home) = std::env::var("COLIMA_HOME") {
         let trimmed = env_home.trim();
         if !trimmed.is_empty() {
             return expand_tilde_path(trimmed, home);
         }
+    }
+    if let Some(from_ctx) = detect_colima_home_from_docker_context(home) {
+        return from_ctx;
+    }
+    if let Some(from_proc) = detect_colima_home_from_running_process() {
+        return from_proc;
     }
     let dot_colima = home.join(".colima");
     if dot_colima.exists() {
@@ -26,6 +135,19 @@ pub fn resolve_colima_home(home: &Path) -> PathBuf {
         return xdg_colima;
     }
     dot_colima
+}
+
+pub fn colima_socket_path(colima_home: &Path, profile: &str) -> PathBuf {
+    let prof = if profile.is_empty() {
+        "default"
+    } else {
+        profile
+    };
+    colima_home.join(prof).join("docker.sock")
+}
+
+pub fn colima_home_has_instance(colima_home: &Path, profile: &str) -> bool {
+    colima_yaml_path(colima_home, profile).exists() || colima_home.join("_lima").exists()
 }
 
 /// Resolves the active Colima profile from `~/.docker/config.json` (`colima` -> `default`,
@@ -196,7 +318,11 @@ pub fn merge_colima_yaml(raw: &str, update: &DockerResourceUpdate) -> DomainResu
     let existing_disk_gb = existing_vm.disk_size_mb / 1024;
     let target_disk_gb = (update.disk_size_mb / 1024).max(16);
 
-    if update.update_vm_settings && existing_disk_gb > 0 && target_disk_gb < existing_disk_gb {
+    if update.update_vm_settings
+        && !raw.trim().is_empty()
+        && existing_disk_gb > 0
+        && target_disk_gb < existing_disk_gb
+    {
         return Err(DomainError::Docker(format!(
             "Colima disk size can only be increased (current: {existing_disk_gb} GB)"
         )));
@@ -503,6 +629,116 @@ pub fn relocate_colima_datadisk(
     Ok(())
 }
 
+/// Relocates an entire Colima home directory (preserving sparse virtual disks `disk` and `datadisk`
+/// across volumes and skipping ephemeral runtime sockets/locks).
+pub fn relocate_colima_home(old_home: &Path, new_home: &Path) -> DomainResult<()> {
+    if old_home == new_home {
+        return Ok(());
+    }
+    if new_home.starts_with(old_home) || old_home.starts_with(new_home) {
+        return Err(DomainError::Docker(format!(
+            "cannot move Colima home between overlapping directories ({} -> {})",
+            old_home.display(),
+            new_home.display()
+        )));
+    }
+    validate_destination_folder(new_home)?;
+    if !old_home.exists() {
+        return Ok(());
+    }
+
+    move_dir_contents_sparse(old_home, new_home)?;
+    let _ = std::fs::remove_dir_all(old_home);
+    Ok(())
+}
+
+fn is_ephemeral_colima_runtime_file(name: &str) -> bool {
+    name.ends_with(".sock")
+        || name.ends_with(".pid")
+        || name == "in_use_by"
+        || name == "boot-session.tmp"
+}
+
+fn move_dir_contents_sparse(src_dir: &Path, dst_dir: &Path) -> DomainResult<()> {
+    std::fs::create_dir_all(dst_dir).map_err(|err| {
+        DomainError::Docker(format!(
+            "failed to create directory {}: {err}",
+            dst_dir.display()
+        ))
+    })?;
+
+    let entries = std::fs::read_dir(src_dir).map_err(|err| {
+        DomainError::Docker(format!(
+            "failed to read directory {}: {err}",
+            src_dir.display()
+        ))
+    })?;
+
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            DomainError::Docker(format!("failed iterating {}: {err}", src_dir.display()))
+        })?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_ephemeral_colima_runtime_file(&name_str) {
+            continue;
+        }
+
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(&name);
+        let meta = std::fs::symlink_metadata(&src_path).map_err(|err| {
+            DomainError::Docker(format!("failed inspecting {}: {err}", src_path.display()))
+        })?;
+
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(&src_path) {
+                if dst_path.exists() || std::fs::symlink_metadata(&dst_path).is_ok() {
+                    let _ = std::fs::remove_file(&dst_path);
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &dst_path).map_err(|err| {
+                    DomainError::Docker(format!(
+                        "failed recreating symlink {} -> {}: {err}",
+                        dst_path.display(),
+                        target.display()
+                    ))
+                })?;
+            }
+        } else if meta.is_dir() {
+            move_dir_contents_sparse(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            if dst_path.exists() {
+                continue;
+            }
+            move_sparse_file_safely(&src_path, &dst_path)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Ensures the active Docker CLI context (`colima` or `colima-<profile>`) points to
+/// `<colima_home>/<profile>/docker.sock`.
+pub fn sync_colima_docker_context(colima_home: &Path, profile: &str) {
+    let ctx_name = if profile.is_empty() || profile == "default" {
+        "colima".to_string()
+    } else {
+        format!("colima-{profile}")
+    };
+    let sock = colima_socket_path(colima_home, profile);
+    let host_arg = format!("host=unix://{}", sock.display());
+    let docker_bin = find_docker_cli();
+
+    let _ = Command::new(docker_bin)
+        .env("PATH", enriched_path_env())
+        .args(["context", "update", &ctx_name, "--docker", &host_arg])
+        .output();
+    let _ = Command::new(docker_bin)
+        .env("PATH", enriched_path_env())
+        .args(["context", "use", &ctx_name])
+        .output();
+}
+
 pub fn find_colima_cli() -> &'static str {
     if Path::new("/opt/homebrew/bin/colima").exists() {
         "/opt/homebrew/bin/colima"
@@ -513,7 +749,11 @@ pub fn find_colima_cli() -> &'static str {
     }
 }
 
-pub fn control_colima_cli(profile: &str, action: ContainerAction) -> DomainResult<()> {
+pub fn control_colima_cli(
+    colima_home: &Path,
+    profile: &str,
+    action: ContainerAction,
+) -> DomainResult<()> {
     let subcmd = match action {
         ContainerAction::Start => "start",
         ContainerAction::Stop => "stop",
@@ -528,6 +768,7 @@ pub fn control_colima_cli(profile: &str, action: ContainerAction) -> DomainResul
     let colima_bin = find_colima_cli();
     let mut cmd = Command::new(colima_bin);
     cmd.env("PATH", enriched_path_env());
+    cmd.env("COLIMA_HOME", colima_home);
     cmd.arg(subcmd);
     if !profile.is_empty() && profile != "default" {
         cmd.args(["--profile", profile]);
@@ -538,6 +779,9 @@ pub fn control_colima_cli(profile: &str, action: ContainerAction) -> DomainResul
     })?;
 
     if output.status.success() {
+        if matches!(action, ContainerAction::Start | ContainerAction::Restart) {
+            sync_colima_docker_context(colima_home, profile);
+        }
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

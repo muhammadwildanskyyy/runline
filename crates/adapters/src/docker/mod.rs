@@ -166,6 +166,16 @@ impl BollardDockerAdapter {
                     let home = std::env::var_os("HOME").map(PathBuf::from);
                     let mut list =
                         resolve_docker_socket_candidates(docker_host.as_deref(), home.as_deref());
+                    if let Some(ref home_dir) = home {
+                        let colima_home = colima::resolve_colima_home(home_dir);
+                        let profile = colima::resolve_colima_profile(home_dir);
+                        let sock = colima::colima_socket_path(&colima_home, &profile)
+                            .display()
+                            .to_string();
+                        if !list.contains(&sock) {
+                            list.insert(0, sock);
+                        }
+                    }
                     if let Ok(colima_home) = std::env::var("COLIMA_HOME") {
                         let trimmed = colima_home.trim();
                         if !trimmed.is_empty() {
@@ -604,6 +614,7 @@ impl DockerPort for BollardDockerAdapter {
         .await
         .map_err(|err| DomainError::Docker(format!("settings write task failed: {err}")))??;
 
+        self.invalidate_cached_client().await;
         let client = self.connect().await.ok();
         Ok(settings::collect_resource_settings(client.as_ref()).await)
     }
@@ -625,9 +636,11 @@ impl DockerPort for BollardDockerAdapter {
     }
 
     async fn control_docker_desktop(&self, action: ContainerAction) -> DomainResult<()> {
-        tokio::task::spawn_blocking(move || settings::control_docker_desktop_cli(action))
+        let res = tokio::task::spawn_blocking(move || settings::control_docker_desktop_cli(action))
             .await
-            .map_err(|err| DomainError::Docker(format!("docker desktop task failed: {err}")))?
+            .map_err(|err| DomainError::Docker(format!("docker desktop task failed: {err}")))?;
+        self.invalidate_cached_client().await;
+        res
     }
 }
 

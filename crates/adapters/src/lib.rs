@@ -449,6 +449,7 @@ n/opt/homebrew/var/postgresql
             memory_mb: 6144,
             swap_mb: 2048,
             disk_size_mb: 81920,
+            colima_home: String::new(),
             data_folder: "/Volumes/ssd mini/Docker".to_string(),
             move_disk_image: true,
             use_resource_saver: false,
@@ -546,6 +547,7 @@ rosetta: false
             memory_mb: 4096,
             swap_mb: 0,
             disk_size_mb: 120 * 1024,
+            colima_home: String::new(),
             data_folder: String::new(),
             move_disk_image: false,
             use_resource_saver: false,
@@ -579,9 +581,101 @@ rosetta: false
         // Shrinking Colima disk must return an explicit validation error.
         let shrink_update = DockerResourceUpdate {
             disk_size_mb: 50 * 1024,
-            ..valid_update
+            ..valid_update.clone()
         };
         assert!(merge_colima_yaml(sample, &shrink_update).is_err());
+
+        // Fresh empty colima.yaml allows initializing any valid disk size (e.g. 40 GB).
+        let fresh_update = DockerResourceUpdate {
+            disk_size_mb: 40 * 1024,
+            ..valid_update
+        };
+        let fresh = merge_colima_yaml("", &fresh_update)?;
+        assert!(fresh.contains("disk: 40"));
+        Ok(())
+    }
+
+    #[test]
+    fn colima_home_detection_persistence_and_relocation_work() -> DomainResult<()> {
+        use crate::docker::colima::{
+            infer_colima_home_from_socket_path, load_saved_colima_home,
+            parse_colima_home_from_limactl_cmd, relocate_colima_home, save_colima_home_preference,
+        };
+
+        assert_eq!(
+            infer_colima_home_from_socket_path(
+                "/Volumes/ssd_mini/colima_home/default/docker.sock",
+                "default"
+            ),
+            Some(PathBuf::from("/Volumes/ssd_mini/colima_home"))
+        );
+        assert_eq!(
+            infer_colima_home_from_socket_path(
+                "/Volumes/ssd_mini/colima_home/work/docker.sock",
+                "work"
+            ),
+            Some(PathBuf::from("/Volumes/ssd_mini/colima_home"))
+        );
+        assert_eq!(
+            parse_colima_home_from_limactl_cmd(
+                "/opt/homebrew/bin/limactl hostagent --pidfile /Volumes/ssd mini/colima_home/_lima/colima/ha.pid --socket /Volumes/ssd mini/colima_home/_lima/colima/ha.sock colima"
+            ),
+            Some(PathBuf::from("/Volumes/ssd mini/colima_home"))
+        );
+
+        let root = std::env::temp_dir().join(format!("runline-colima-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        let old_colima = root.join("old_colima");
+        let new_colima = root.join("new_colima");
+        std::fs::create_dir_all(old_colima.join("default"))
+            .map_err(|e| DomainError::Docker(e.to_string()))?;
+        std::fs::create_dir_all(old_colima.join("_lima").join("_disks").join("colima"))
+            .map_err(|e| DomainError::Docker(e.to_string()))?;
+        std::fs::write(old_colima.join("default").join("colima.yaml"), "cpu: 4\n")
+            .map_err(|e| DomainError::Docker(e.to_string()))?;
+        std::fs::write(
+            old_colima
+                .join("_lima")
+                .join("_disks")
+                .join("colima")
+                .join("datadisk"),
+            b"DATA",
+        )
+        .map_err(|e| DomainError::Docker(e.to_string()))?;
+        // Ephemeral runtime file should be skipped during relocation.
+        std::fs::write(
+            old_colima
+                .join("_lima")
+                .join("_disks")
+                .join("colima")
+                .join("in_use_by"),
+            b"stale",
+        )
+        .map_err(|e| DomainError::Docker(e.to_string()))?;
+
+        // Overlapping destination must be rejected.
+        assert!(relocate_colima_home(&old_colima, &old_colima.join("nested")).is_err());
+
+        relocate_colima_home(&old_colima, &new_colima)?;
+        assert!(new_colima.join("default").join("colima.yaml").exists());
+        assert!(new_colima
+            .join("_lima")
+            .join("_disks")
+            .join("colima")
+            .join("datadisk")
+            .exists());
+        assert!(!new_colima
+            .join("_lima")
+            .join("_disks")
+            .join("colima")
+            .join("in_use_by")
+            .exists());
+
+        save_colima_home_preference(&fake_home, &new_colima)?;
+        assert_eq!(load_saved_colima_home(&fake_home), Some(new_colima));
+
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 
@@ -738,6 +832,7 @@ rosetta: false
             memory_mb: 8192,
             swap_mb: 1024,
             disk_size_mb: 65536,
+            colima_home: String::new(),
             data_folder: String::new(),
             move_disk_image: false,
             use_resource_saver: true,
